@@ -1,15 +1,19 @@
 // @bun
-var __esm = (fn, res, err) => () => {
-  if (fn)
-    try {
-      res = fn(fn = 0);
-    } catch (e) {
-      err = [e];
-    }
-  if (err)
-    throw err[0];
-  return res;
+var __defProp = Object.defineProperty;
+var __returnValue = (v) => v;
+function __exportSetter(name, newValue) {
+  this[name] = __returnValue.bind(null, newValue);
+}
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, {
+      get: all[name],
+      enumerable: true,
+      configurable: true,
+      set: __exportSetter.bind(all, name)
+    });
 };
+var __esm = (fn, res) => () => (fn && (res = fn(fn = 0)), res);
 
 // src/types.ts
 var IDENTIFIER = "lumiverse_greeting_image_generator", REQUIRED, DEFAULT_SETTINGS;
@@ -30,6 +34,23 @@ var init_types = __esm(() => {
 });
 
 // src/core.ts
+var exports_core = {};
+__export(exports_core, {
+  greetingPatch: () => greetingPatch,
+  greetings: () => greetings,
+  imageOccurrences: () => imageOccurrences,
+  insertImage: () => insertImage,
+  isPending: () => isPending,
+  jobGreeting: () => jobGreeting,
+  moveMarkup: () => moveMarkup,
+  needsUpload: () => needsUpload,
+  referenceParts: () => referenceParts,
+  removeOccurrence: () => removeOccurrence,
+  resolveImage: () => resolveImage,
+  settingsFrom: () => settingsFrom,
+  supportsReference: () => supportsReference,
+  targetIndex: () => targetIndex
+});
 function settingsFrom(value) {
   const v = value && typeof value === "object" ? value : {};
   return {
@@ -820,8 +841,8 @@ spindle.onFrontendMessage(async (raw, userId) => {
         result = await e.attach(input);
         break;
       case "reference-upload": {
-        await Promise.resolve().then(() => init_core());
-        referenceParts(input.dataUrl);
+        const { referenceParts: referenceParts2 } = await Promise.resolve().then(() => (init_core(), exports_core));
+        referenceParts2(input.dataUrl);
         const image = await spindle.images.uploadFromDataUrl(input.dataUrl, { originalFilename: "set-reference.png", owner_character_id: input.characterId, userId });
         result = image.id;
         break;

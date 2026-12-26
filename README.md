@@ -17,6 +17,12 @@ bun test tests
 bun run build
 ```
 
+Build with the Bun version in `.bun-version`; other versions can bundle the same source differently. `bunx bun@$(cat .bun-version) run build` uses it without changing your installed Bun.
+
+### Releasing
+
+Every pull request raises the version in `spindle.json` and `package.json` and commits the rebuilt `dist` files. The Release workflow checks this along with the types and tests. Merging to `main` publishes the new version as a GitHub release.
+
 The isolated UI preview runs with `bun run preview` at `http://127.0.0.1:4318`. It uses in-memory sample characters, simulated generations, and lightweight stand-ins for Lumiverse’s mounted form components. It does not contact image providers or Catbox. Real host components are used in the installed extension.
 
 Local-network HTTP access is supported. Frontend request IDs use `crypto.getRandomValues()`, which works without HTTPS. **Copy image link** falls back to the browser's legacy copy action or a selectable link when the Clipboard API is unavailable. Server-side image job IDs and Catbox credential hashing remain in the Bun backend.

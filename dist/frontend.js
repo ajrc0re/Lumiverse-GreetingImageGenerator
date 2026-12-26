@@ -35,9 +35,9 @@ function watchActiveCharacter(ctx, changed, report) {
   try {
     if (ctx.state) {
       const initial = ctx.state.get("chat.active");
-      const unsubscribe = ctx.state.subscribe("chat.active", changed);
+      const unsubscribe2 = ctx.state.subscribe("chat.active", changed);
       changed(initial);
-      return unsubscribe;
+      return unsubscribe2;
     }
   } catch (error) {
     if (!/spindle_authority_map_unwired|SELECTOR_UNKNOWN/.test(String(error))) {
@@ -464,7 +464,7 @@ function setup(ctx) {
   const handles = [], disposers = [];
   let closeSheet;
   const batchJobs = new Map;
-  function rpc(action, input = {}, timeout = 360000) {
+  function rpc(action2, input = {}, timeout = 360000) {
     if (destroyed)
       return Promise.reject(new Error("Extension closed"));
     const requestId = createRequestId();
@@ -474,7 +474,7 @@ function setup(ctx) {
         reject(new Error("The extension request timed out. Check recent jobs before retrying."));
       }, timeout);
       pending.set(requestId, { resolve, reject, timer });
-      ctx.sendToBackend({ type: "gig:request", requestId, action, input });
+      ctx.sendToBackend({ type: "gig:request", requestId, action: action2, input });
     });
   }
   function notify(message, error = false) {
@@ -778,11 +778,11 @@ function setup(ctx) {
       images.append(plus);
       card.append(images);
       const actions = el("div", "gig-row");
-      const editPrompt = action("View/edit image prompt", () => prepareForReview(greeting), "gig-link");
-      editPrompt.disabled = running || !active.chatId;
+      const editPrompt2 = action("View/edit image prompt", () => prepareForReview(greeting), "gig-link");
+      editPrompt2.disabled = running || !active.chatId;
       const attach = action("Attach image", () => attachImage(char, greeting), "gig-link");
       attach.disabled = running;
-      actions.append(editPrompt, attach);
+      actions.append(editPrompt2, attach);
       card.append(actions);
       if (waiting.length) {
         const section = el("div", "gig-recovery"), top = el("div", "gig-row");
@@ -944,18 +944,18 @@ function setup(ctx) {
       if (await copyText(url, s.panel))
         notify("Image link copied.");
       else {
-        let field = s.panel.querySelector("[data-copy-link]");
-        if (!field) {
-          field = el("input");
-          field.type = "text";
-          field.readOnly = true;
-          field.dataset.copyLink = "";
-          field.setAttribute("aria-label", "Image link to copy");
-          s.panel.append(field);
+        let field2 = s.panel.querySelector("[data-copy-link]");
+        if (!field2) {
+          field2 = el("input");
+          field2.type = "text";
+          field2.readOnly = true;
+          field2.dataset.copyLink = "";
+          field2.setAttribute("aria-label", "Image link to copy");
+          s.panel.append(field2);
         }
-        field.value = url;
-        field.focus();
-        field.select();
+        field2.value = url;
+        field2.focus();
+        field2.select();
         notify("Automatic copying is unavailable. Copy the selected image link.");
       }
     }));
@@ -1438,7 +1438,7 @@ function setup(ctx) {
       settingsPage.append(d);
       return d;
     };
-    const field = (parent, label) => {
+    const field2 = (parent, label) => {
       const f = el("div", "gig-field");
       f.append(el("label", "", label));
       const target = el("div");
@@ -1447,11 +1447,11 @@ function setup(ctx) {
       return target;
     };
     const nativeSelect = (parent, label, options, value, change) => {
-      const target = field(parent, label);
-      handles.push(ctx.components.mountSelect(target, { options: options.map(([value, label]) => ({ value, label })), value, onChange: change, ariaLabel: label, portal: false }));
+      const target = field2(parent, label);
+      handles.push(ctx.components.mountSelect(target, { options: options.map(([value2, label2]) => ({ value: value2, label: label2 })), value, onChange: change, ariaLabel: label, portal: false }));
     };
     const nativeText = (parent, label, value, change, area = false) => {
-      const target = field(parent, label);
+      const target = field2(parent, label);
       handles.push(area ? ctx.components.mountTextArea(target, { value, onChange: change, rows: 4, ariaLabel: label }) : ctx.components.mountTextInput(target, { value, onChange: change, ariaLabel: label }));
     };
     const generation = section("Image generation", true);
@@ -1496,7 +1496,7 @@ function setup(ctx) {
       secret.autocomplete = "new-password";
       secret.placeholder = hasSecret ? "Userhash saved securely" : "Paste your Catbox userhash";
       secret.setAttribute("aria-label", "Catbox userhash");
-      field(storage, "Catbox account userhash").append(secret);
+      field2(storage, "Catbox account userhash").append(secret);
       const row = el("div", "gig-row");
       row.append(action("Save userhash", async () => {
         await rpc("secret", { value: secret.value });
@@ -1554,8 +1554,8 @@ function setup(ctx) {
         renderSettings();
       }, "gig-link"));
       guide.append(row);
-      const provider = connections.find((c) => c.id === settings.connectionId)?.provider || "";
-      guide.append(el("p", "gig-muted", supportsReference(provider) ? "Reference images are forwarded to this provider. Results depend on the selected model; matching appearance is not guaranteed." : "This provider uses shared text instructions only. Reference conditioning is supported for OpenAI, Google Gemini, and OpenRouter."));
+      const provider2 = connections.find((c) => c.id === settings.connectionId)?.provider || "";
+      guide.append(el("p", "gig-muted", supportsReference(provider2) ? "Reference images are forwarded to this provider. Results depend on the selected model; matching appearance is not guaranteed." : "This provider uses shared text instructions only. Reference conditioning is supported for OpenAI, Google Gemini, and OpenRouter."));
     }
     const advanced = section("Advanced");
     const provider = providers.find((p) => p.id === connections.find((c) => c.id === settings.connectionId)?.provider);
@@ -1571,7 +1571,7 @@ function setup(ctx) {
           saveSettings();
         });
       else if (schema.type === "integer" || schema.type === "number") {
-        const target = field(advanced, `${key} override`);
+        const target = field2(advanced, `${key} override`);
         handles.push(ctx.components.mountNumericInput(target, { value: typeof settings.parameters[key] === "number" ? settings.parameters[key] : null, allowEmpty: true, integer: schema.type === "integer", min: schema.min, max: schema.max, step: schema.step, placeholder: "Inherit profile", ariaLabel: `${key} override`, onChange: (value) => {
           if (value === null)
             delete settings.parameters[key];
