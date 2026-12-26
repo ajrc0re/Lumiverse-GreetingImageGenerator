@@ -35,9 +35,9 @@ function watchActiveCharacter(ctx, changed, report) {
   try {
     if (ctx.state) {
       const initial = ctx.state.get("chat.active");
-      const unsubscribe2 = ctx.state.subscribe("chat.active", changed);
+      const unsubscribe = ctx.state.subscribe("chat.active", changed);
       changed(initial);
-      return unsubscribe2;
+      return unsubscribe;
     }
   } catch (error) {
     if (!/spindle_authority_map_unwired|SELECTOR_UNKNOWN/.test(String(error))) {
@@ -132,8 +132,11 @@ var styles_default = `.gig { --g-accent: var(--lumiverse-primary, #a594db); --g-
 .gig-sheet > img { width: 100%; max-height: 65vh; object-fit: contain; border-radius: 9px; background: var(--g-card); }
 .gig-sheet .gig-actions { margin-top: 0; padding-top: 12px; display: flex; gap: 8px; flex-wrap: wrap; position: sticky; bottom: 0; background: var(--g-bg); }
 .gig-reference { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; }
-.gig button.gig-review-preview { width: 64px; height: 64px; padding: 0; border-radius: 8px; overflow: hidden; cursor: zoom-in; }
-.gig-review-preview img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.gig-pending { display: flex; gap: 10px; align-items: flex-start; }
+.gig-pending .gig-image { flex-shrink: 0; border-style: dashed; border-color: var(--g-accent); }
+.gig-pending .gig-image > button:first-child { cursor: zoom-in; }
+.gig-pending > .gig-grow { flex: 1; min-width: 0; }
+.gig-pending p, .gig-recovery > p { margin: 0 0 8px; overflow-wrap: anywhere; }
 .gig-recovery { border-top: 1px solid var(--g-border); margin-top: 10px; padding-top: 10px; display: grid; gap: 8px; }
 .gig-inline-check { display: inline-flex; gap: 6px; align-items: center; font-size: 12px; cursor: pointer; }
 @keyframes gig-pulse { 50% { opacity: .3; } }
@@ -325,6 +328,19 @@ function resolveImage(source, character) {
   }
   return /^(https?:\/\/|\/(?!\/)|data:image\/(?:png|jpeg|webp|gif|avif);base64,)/i.test(source) ? { url: source } : {};
 }
+var isPending = (job) => !!(job.imageId || job.publicUrl) && !job.inserted && !job.discarded && !job.imageDeleted && ["review", "failed", "stopped"].includes(job.stage);
+var needsUpload = (job) => job.settings.host !== "local" && !job.publicUrl;
+var prose = (text, images) => [...images].reverse().reduce((s, o) => s.slice(0, o.start) + s.slice(o.end), text).replace(/\s+/g, " ").trim();
+function jobGreeting(all, job) {
+  const same = all[job.index];
+  if (same?.text === job.original)
+    return same;
+  const wanted = prose(job.original, imageOccurrences(job.original)), matches = (g) => prose(g.text, g.images) === wanted;
+  if (!wanted || same && matches(same))
+    return same;
+  const moved = all.filter(matches);
+  return moved.length === 1 ? moved[0] : same;
+}
 var supportsReference = (provider) => ["openai", "google_gemini", "openrouter"].includes(provider);
 
 // src/native.ts
@@ -377,7 +393,7 @@ async function localDataUrl(imageId) {
 }
 
 // src/frontend.ts
-var labels = { queued: "Queued", preparing: "Preparing prompt", generating: "Generating", uploading: "Uploading", saving: "Saving", review: "Ready to add", complete: "Complete", failed: "Failed", stopped: "Stopped" };
+var labels = { queued: "Queued", preparing: "Preparing prompt", generating: "Generating", uploading: "Uploading", saving: "Saving", review: "Pending", complete: "Complete", failed: "Failed", stopped: "Stopped" };
 function el(tag, cls = "", text) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -448,7 +464,7 @@ function setup(ctx) {
   const handles = [], disposers = [];
   let closeSheet;
   const batchJobs = new Map;
-  function rpc(action2, input = {}, timeout = 360000) {
+  function rpc(action, input = {}, timeout = 360000) {
     if (destroyed)
       return Promise.reject(new Error("Extension closed"));
     const requestId = createRequestId();
@@ -458,7 +474,7 @@ function setup(ctx) {
         reject(new Error("The extension request timed out. Check recent jobs before retrying."));
       }, timeout);
       pending.set(requestId, { resolve, reject, timer });
-      ctx.sendToBackend({ type: "gig:request", requestId, action: action2, input });
+      ctx.sendToBackend({ type: "gig:request", requestId, action, input });
     });
   }
   function notify(message, error = false) {
@@ -598,8 +614,16 @@ function setup(ctx) {
   function visibleGreetings() {
     return character ? greetings(character).filter((g) => (filter === "all" || (filter === "without" ? !g.images.length : !!g.images.length)) && (field === "title" ? g.title : g.text).toLowerCase().includes(query.toLowerCase())) : [];
   }
-  function currentJob(g) {
-    return [...data.jobs].reverse().find((j) => j.index === g.index && !j.imageDeleted);
+  function jobsByGreeting(all) {
+    const result = new Map;
+    for (const job of data.jobs) {
+      if (job.imageDeleted || job.discarded)
+        continue;
+      const index = jobGreeting(all, job)?.index;
+      if (index !== undefined)
+        result.set(index, [...result.get(index) ?? [], job]);
+    }
+    return result;
   }
   function renderGreetings() {
     const scroll = greetingPage.scrollTop;
@@ -618,6 +642,7 @@ function setup(ctx) {
       return;
     }
     const char = character, all = greetings(char), visible = visibleGreetings();
+    const jobs = jobsByGreeting(all), pendingFor = (g) => (jobs.get(g.index) ?? []).filter(isPending);
     const heading = el("div", "gig-heading"), headingText = el("div", "gig-grow");
     if (char.image_id)
       heading.append(image(`/api/v1/images/${char.image_id}?size=sm`, "", "gig-avatar"));
@@ -667,6 +692,11 @@ function setup(ctx) {
       const generate = action(`Generate selected (${selected.size})`, () => startBatch(all.filter((g) => selected.has(g.index))), "gig-primary");
       generate.disabled = running || !selected.size || !active.chatId;
       row.append(generate);
+      const waiting = all.filter((g) => selected.has(g.index)).flatMap(pendingFor);
+      const attachAll = action(`Attach all (${waiting.length})`, () => attachPending(waiting, char));
+      attachAll.disabled = running || !waiting.length;
+      attachAll.title = "Attach every pending image of the selected greetings";
+      row.append(attachAll);
       tools.append(row);
     }
     const utility = el("div", "gig-row");
@@ -696,9 +726,9 @@ function setup(ctx) {
         head.append(check);
       }
       head.append(el("span", "gig-number", String(greeting.index + 1).padStart(2, "0")), el("h3", "", greeting.title));
-      const job = currentJob(greeting);
+      const job = jobs.get(greeting.index)?.at(-1), waiting = pendingFor(greeting);
       if (job) {
-        const status = el("span", `gig-status ${["generating", "preparing", "uploading", "saving"].includes(job.stage) ? "busy" : job.stage}`, labels[job.stage]);
+        const status = el("span", `gig-status ${["generating", "preparing", "uploading", "saving"].includes(job.stage) ? "busy" : job.stage}`, waiting.length && ["review", "complete"].includes(job.stage) ? `${waiting.length} pending` : labels[job.stage]);
         status.setAttribute("aria-live", "polite");
         head.append(status);
       }
@@ -748,26 +778,33 @@ function setup(ctx) {
       images.append(plus);
       card.append(images);
       const actions = el("div", "gig-row");
-      const editPrompt2 = action("View/edit image prompt", () => prepareForReview(greeting), "gig-link");
-      editPrompt2.disabled = running || !active.chatId;
+      const editPrompt = action("View/edit image prompt", () => prepareForReview(greeting), "gig-link");
+      editPrompt.disabled = running || !active.chatId;
       const attach = action("Attach image", () => attachImage(char, greeting), "gig-link");
       attach.disabled = running;
-      actions.append(editPrompt2, attach);
+      actions.append(editPrompt, attach);
       card.append(actions);
-      if (job?.error)
-        card.append(el("p", "gig-muted", job.error));
-      if (job && ["review", "failed", "stopped", "queued"].includes(job.stage))
-        card.append(recovery(job, char));
+      if (waiting.length) {
+        const section = el("div", "gig-recovery"), top = el("div", "gig-row");
+        const another = action("Generate another", () => generateAgain(waiting.at(-1), false));
+        another.disabled = running || !active.chatId;
+        another.title = "Create an additional image and keep the pending ones";
+        top.append(el("span", "gig-grow gig-muted", `Pending ${waiting.length === 1 ? "image" : `images (${waiting.length})`}`), another);
+        section.append(top, ...waiting.map((j) => pendingItem(j, char, all)));
+        card.append(section);
+      }
+      if (job && !isPending(job) && !job.inserted && ["failed", "stopped", "queued"].includes(job.stage))
+        card.append(recovery(job));
       list.append(card);
     }
     greetingPage.append(list);
-    const old = data.jobs.filter((j) => !j.imageDeleted && j.imageId && !j.inserted && !visible.some((g) => currentJob(g)?.id === j.id));
+    const old = data.jobs.filter((j) => isPending(j) && !visible.some((g) => jobs.get(g.index)?.includes(j)));
     if (old.length) {
       const section = el("details", "gig-section");
-      section.append(el("summary", "", `Saved results (${old.length})`));
+      section.append(el("summary", "", `Other pending images (${old.length})`));
       for (const job of old) {
         const block = el("div", "gig-card");
-        block.append(el("h3", "", job.title), recovery(job, char));
+        block.append(el("h3", "", job.title), pendingItem(job, char, all));
         section.append(block);
       }
       greetingPage.append(section);
@@ -775,44 +812,63 @@ function setup(ctx) {
     greetingPage.scrollTop = scroll;
     renderBatch();
   }
-  function recovery(job, char) {
+  function recovery(job) {
     const panel = el("div", "gig-recovery"), row = el("div", "gig-row");
-    if (job.imageId || job.publicUrl) {
-      if (job.localUrl || job.publicUrl) {
-        const url = job.publicUrl || job.localUrl;
-        const thumb = action("", () => {
-          const preview = sheet(`Image preview · ${job.title}`);
-          preview.panel.append(image(url, job.title));
-        }, "gig-review-preview");
-        thumb.setAttribute("aria-label", `Preview saved image for ${job.title}`);
-        thumb.title = "View full-size image";
-        thumb.append(image(url, "Saved result"));
-        panel.append(thumb);
-      }
-      const add = action("Apply to greeting…", () => applyResult(job, char));
-      add.disabled = running;
-      row.append(add);
-      if (!job.publicUrl && job.settings.host !== "local") {
-        const retry = action("Retry upload", () => retryJobs([job]));
-        retry.disabled = running;
-        row.append(retry);
-        const local = action("Use local", () => applyResult(job, char, true));
-        local.disabled = running;
-        row.append(local);
-      }
-      if (job.imageId)
-        row.append(action("Use as set reference", async () => {
-          await saveGuide({ ...data.guide, referenceId: job.imageId });
-          renderSettings();
-          notify("Set reference selected.");
-        }, "gig-link"));
-    } else {
-      const retry = action(job.prompt ? "Generate image" : "Retry prompt", () => retryJobs([job]));
-      retry.disabled = running;
-      row.append(retry);
-    }
+    if (job.error)
+      panel.append(el("p", "gig-muted", job.error));
+    const retry = action(job.prompt ? "Generate image" : "Retry prompt", () => retryJobs([job]));
+    retry.disabled = running;
+    const dismiss = action("Dismiss", async () => {
+      await rpc("discard", { characterId: job.characterId, id: job.id });
+      await loadCharacter();
+    }, "gig-link");
+    dismiss.disabled = running;
+    row.append(retry, dismiss);
     panel.append(row);
     return panel;
+  }
+  function pendingItem(job, char, all) {
+    const item = el("div", "gig-pending"), tile = el("div", "gig-image"), body = el("div", "gig-grow"), row = el("div", "gig-row");
+    const url = job.publicUrl || job.localUrl || `/api/v1/images/${encodeURIComponent(job.imageId)}`;
+    const view = action("", () => {
+      sheet(`Image preview · ${job.title}`).panel.append(image(url, job.title));
+    });
+    view.className = "";
+    view.setAttribute("aria-label", `Preview pending image for ${job.title}`);
+    view.title = "View full-size image";
+    view.append(image(url, "Pending image"));
+    const remove = action("×", () => deletePending(job));
+    remove.className = "gig-remove";
+    remove.setAttribute("aria-label", "Delete this pending image");
+    remove.disabled = running;
+    tile.append(view, remove);
+    const add = (text, title, fn, cls = "") => {
+      const b = action(text, fn, cls);
+      b.title = title;
+      b.disabled = running;
+      row.append(b);
+      return b;
+    };
+    if (needsUpload(job)) {
+      add("Retry upload", "Upload this image again", () => retryJobs([job]), "gig-primary");
+      add("Attach local copy", "Attach the copy stored on this server", () => attachPending([job], char, true));
+    } else
+      add("Attach", "Attach to the greeting this image was generated for", () => attachPending([job], char), "gig-primary");
+    const again = add("Regenerate", "Generate a new image, then delete this one", () => generateAgain(job, true));
+    again.disabled ||= !active.chatId || !jobGreeting(all, job);
+    if (all.length > 1)
+      add("Move to…", "Attach to a different greeting", () => movePending(job, char));
+    if (job.imageId)
+      add("Use as set reference", "Guide future images with this one", async () => {
+        await saveGuide({ ...data.guide, referenceId: job.imageId });
+        renderSettings();
+        notify("Set reference selected.");
+      }, "gig-link");
+    if (job.error)
+      body.append(el("p", "gig-muted", job.error));
+    body.append(row);
+    item.append(tile, body);
+    return item;
   }
   function sheet(title) {
     closeSheet?.();
@@ -888,18 +944,18 @@ function setup(ctx) {
       if (await copyText(url, s.panel))
         notify("Image link copied.");
       else {
-        let field2 = s.panel.querySelector("[data-copy-link]");
-        if (!field2) {
-          field2 = el("input");
-          field2.type = "text";
-          field2.readOnly = true;
-          field2.dataset.copyLink = "";
-          field2.setAttribute("aria-label", "Image link to copy");
-          s.panel.append(field2);
+        let field = s.panel.querySelector("[data-copy-link]");
+        if (!field) {
+          field = el("input");
+          field.type = "text";
+          field.readOnly = true;
+          field.dataset.copyLink = "";
+          field.setAttribute("aria-label", "Image link to copy");
+          s.panel.append(field);
         }
-        field2.value = url;
-        field2.focus();
-        field2.select();
+        field.value = url;
+        field.focus();
+        field.select();
         notify("Automatic copying is unavailable. Copy the selected image link.");
       }
     }));
@@ -926,15 +982,60 @@ function setup(ctx) {
         s.close();
         notify("Set reference selected.");
       }));
+    if (greetings(char).length > 1) {
+      const move = action("Move to another greeting…", () => chooseGreeting("Move image to another greeting", "Move image", char, greeting.index, async (index, original) => {
+        await rpc("move", { characterId: char.id, from: { index: greeting.index, original: greeting.text, occurrence }, to: { index, original } });
+      }));
+      move.disabled = running;
+      row.append(move);
+    }
+    s.panel.append(row);
+  }
+  async function deleteLocalFile(characterId, imageId) {
+    const { deleted } = await hostRequest(`/images/${encodeURIComponent(imageId)}?unused=true`, "DELETE");
+    if (deleted)
+      await rpc("deleted-local", { characterId, imageId });
+    return deleted;
+  }
+  async function discardPending(job, permanent) {
+    let kept = "";
+    if (permanent) {
+      const owned = await rpc("job-eligibility", { characterId: job.characterId, id: job.id });
+      if (owned.catbox)
+        await rpc("delete-public", { characterId: job.characterId, source: owned.publicUrl });
+      else if (owned.publicUrl)
+        kept = " The public copy cannot be deleted by this extension.";
+      if (owned.local && owned.imageId) {
+        if (!await deleteLocalFile(job.characterId, owned.imageId))
+          kept += " The local file is still used elsewhere and was kept.";
+      } else if (owned.imageId)
+        kept += " The local file was kept because it is the set reference or its ownership could not be verified.";
+    }
+    await rpc("discard", { characterId: job.characterId, id: job.id });
+    return kept;
+  }
+  function deletePending(job) {
+    const s = sheet("Delete pending image"), row = el("div", "gig-actions");
+    let permanent = true;
+    s.panel.append(el("p", "", "Delete this pending image? It has not been attached, so the greeting will not change."), checkbox("Also delete the file saved on disk", true, (value) => {
+      permanent = value;
+    }), el("p", "gig-muted", "Permanent deletion cannot be undone. An image uploaded to your Catbox account is deleted there too."));
+    row.append(action("Cancel", s.close), action("Delete image", async () => {
+      await requirePermissions();
+      const kept = await discardPending(job, permanent);
+      s.close();
+      await loadCharacter();
+      notify(`Pending image deleted.${permanent ? kept : " The saved file was kept."}`);
+    }, "gig-danger"));
     s.panel.append(row);
   }
   async function removeImage(char, greeting, occurrence) {
     const eligible = await rpc("eligibility", { characterId: char.id, source: occurrence.source });
     const s = sheet("Remove image"), row = el("div", "gig-actions");
-    let permanent = false;
+    let permanent = eligible.local || eligible.catbox;
     s.panel.append(el("p", "", "Remove this image occurrence from the greeting? Other image occurrences and the greeting text will remain."));
     if (eligible.local || eligible.catbox) {
-      s.panel.append(checkbox("Also permanently delete the stored file", false, (value) => {
+      s.panel.append(checkbox(eligible.local ? "Also delete the file saved on disk" : "Also delete the public Catbox file", true, (value) => {
         permanent = value;
       }), el("p", "gig-muted", eligible.catbox ? "Deleting this public file breaks every shared link to it. Permanent deletion cannot be undone." : "Local deletion is allowed only if Lumiverse finds no remaining references. Permanent deletion cannot be undone."));
     }
@@ -946,11 +1047,9 @@ function setup(ctx) {
         if (permanent) {
           const verified = await rpc("eligibility", { characterId: char.id, source: occurrence.source });
           if (verified.local && verified.imageId) {
-            const result = await hostRequest(`/images/${encodeURIComponent(verified.imageId)}?unused=true`, "DELETE");
-            if (result.deleted) {
-              await rpc("deleted-local", { characterId: char.id, imageId: verified.imageId });
+            if (await deleteLocalFile(char.id, verified.imageId))
               message = "Image removed and local file deleted.";
-            } else
+            else
               message = "Image removed. The local file is still referenced elsewhere and was retained.";
           } else if (verified.catbox) {
             await rpc("delete-public", { characterId: char.id, source: occurrence.source });
@@ -1005,22 +1104,31 @@ function setup(ctx) {
     }), action("Attach URL", () => attach({ url: url.value }), "gig-primary"));
     s.panel.append(row);
   }
-  async function applyResult(job, char, local = false) {
-    const fresh = await ctx.characters.get(char.id);
-    const options = greetings(fresh), s = sheet("Apply saved image");
-    s.panel.append(el("p", "gig-muted", "Choose the greeting that should receive this saved image. Its current text will be preserved."));
-    let index = Math.min(job.index, options.length - 1);
-    s.panel.append(select(options.map((g) => [String(g.index), g.title]), String(index), (value) => {
-      index = Number(value);
+  async function attachPending(jobs, char, local = false) {
+    await requirePermissions();
+    const { attached, skipped } = await rpc("attach-pending", { characterId: char.id, ids: jobs.map((j) => j.id), local });
+    await loadCharacter();
+    const done = attached ? `${attached === 1 ? "Image" : `${attached} images`} attached. Undo is available.` : "";
+    notify([done, ...skipped.map((reason) => `Not attached: ${reason}.`)].filter(Boolean).join(" "), !!skipped.length);
+  }
+  async function chooseGreeting(title, label, char, current, move) {
+    const options = greetings(await ctx.characters.get(char.id)).filter((g) => g.index !== current), s = sheet(title);
+    let target = options[0];
+    s.panel.append(el("p", "gig-muted", "Choose the greeting that should receive this image. Its text will be preserved."), select(options.map((g) => [String(g.index), g.title]), String(target.index), (value) => {
+      target = options.find((g) => g.index === Number(value));
     }, "Destination greeting"));
     const row = el("div", "gig-actions");
-    row.append(action("Cancel", s.close), action("Add image", async () => {
-      await rpc("apply", { characterId: char.id, id: job.id, explicit: { index, original: options[index].text, local } });
+    row.append(action("Cancel", s.close), action(label, async () => {
+      await requirePermissions();
+      await move(target.index, target.text);
       s.close();
       await loadCharacter();
-      notify("Saved image added.");
+      notify(`Image moved to ${target.title}. Undo is available.`);
     }, "gig-primary"));
     s.panel.append(row);
+  }
+  function movePending(job, char) {
+    return chooseGreeting("Move image to another greeting", "Move and attach", char, jobGreeting(greetings(char), job)?.index, (index, original) => rpc("apply", { characterId: char.id, id: job.id, explicit: { index, original } }));
   }
   function batchContext() {
     if (!character || !active.chatId)
@@ -1104,7 +1212,7 @@ function setup(ctx) {
     stopRequested = false;
     let job;
     try {
-      const reusable = [...data.jobs].reverse().find((j) => j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted);
+      const reusable = [...data.jobs].reverse().find((j) => j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.discarded && !j.replaces);
       job = reusable || await makeJob(greeting);
       batchIds = [job.id];
       batchCharacter = job.characterId;
@@ -1137,7 +1245,7 @@ function setup(ctx) {
     try {
       const jobs = [];
       for (const greeting of items) {
-        const cached = [...preparedJobs].reverse().find((j) => j.characterId === snapshot.characterId && j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.inserted);
+        const cached = [...preparedJobs].reverse().find((j) => j.characterId === snapshot.characterId && j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.inserted && !j.discarded && !j.replaces);
         if (stopRequested)
           break;
         const job = cached || await makeJob(greeting, snapshot);
@@ -1168,6 +1276,56 @@ function setup(ctx) {
       await loadCharacter();
     }
   }
+  async function generateAgain(source, replace) {
+    if (running)
+      return;
+    const greeting = character && jobGreeting(greetings(character), source);
+    if (!greeting)
+      throw new Error("The greeting for this image no longer exists");
+    const snapshot = { ...batchContext(), replaces: replace ? source.id : undefined };
+    snapshot.settings.review = true;
+    delete snapshot.settings.parameters.seed;
+    running = true;
+    stopRequested = false;
+    batchIds = [];
+    batchJobs.clear();
+    renderGreetings();
+    let job;
+    try {
+      job = await makeJob(greeting, snapshot);
+      batchIds = [job.id];
+      batchCharacter = job.characterId;
+      if (source.prompt) {
+        Object.assign(job, await rpc("prepared", { characterId: job.characterId, id: job.id, prompt: source.prompt }));
+        updateJob(job);
+      } else
+        await getPrompt(job);
+      if (job.settings.reviewPrompt && !await editPrompt(job))
+        return;
+      await executeJob(job);
+    } catch (e) {
+      if (job)
+        await rpc("failed", { characterId: job.characterId, id: job.id, error: String(e) });
+      throw e;
+    } finally {
+      running = false;
+      renderBatch();
+      await loadCharacter();
+    }
+  }
+  async function replacePrevious(job) {
+    const { data: stored } = await rpc("load", { characterId: job.characterId });
+    const previous = stored.jobs.find((j) => j.id === job.replaces);
+    if (!previous || !isPending(previous))
+      return;
+    try {
+      const kept = await discardPending(previous, true);
+      if (kept)
+        notify(`Image replaced.${kept}`);
+    } catch (e) {
+      notify(`The new image is ready, but the previous one could not be deleted: ${e instanceof Error ? e.message : String(e)}`, true);
+    }
+  }
   async function executeJob(job, retryGeneration = false) {
     if (stopRequested)
       return;
@@ -1181,6 +1339,8 @@ function setup(ctx) {
       return;
     const result = await rpc("run", { characterId: job.characterId, id: job.id, options });
     updateJob(result);
+    if (result.replaces && result.stage === "review")
+      await replacePrevious(result);
     if (character?.id === job.characterId)
       await loadCharacter();
   }
@@ -1278,7 +1438,7 @@ function setup(ctx) {
       settingsPage.append(d);
       return d;
     };
-    const field2 = (parent, label) => {
+    const field = (parent, label) => {
       const f = el("div", "gig-field");
       f.append(el("label", "", label));
       const target = el("div");
@@ -1287,11 +1447,11 @@ function setup(ctx) {
       return target;
     };
     const nativeSelect = (parent, label, options, value, change) => {
-      const target = field2(parent, label);
-      handles.push(ctx.components.mountSelect(target, { options: options.map(([value2, label2]) => ({ value: value2, label: label2 })), value, onChange: change, ariaLabel: label, portal: false }));
+      const target = field(parent, label);
+      handles.push(ctx.components.mountSelect(target, { options: options.map(([value, label]) => ({ value, label })), value, onChange: change, ariaLabel: label, portal: false }));
     };
     const nativeText = (parent, label, value, change, area = false) => {
-      const target = field2(parent, label);
+      const target = field(parent, label);
       handles.push(area ? ctx.components.mountTextArea(target, { value, onChange: change, rows: 4, ariaLabel: label }) : ctx.components.mountTextInput(target, { value, onChange: change, ariaLabel: label }));
     };
     const generation = section("Image generation", true);
@@ -1336,7 +1496,7 @@ function setup(ctx) {
       secret.autocomplete = "new-password";
       secret.placeholder = hasSecret ? "Userhash saved securely" : "Paste your Catbox userhash";
       secret.setAttribute("aria-label", "Catbox userhash");
-      field2(storage, "Catbox account userhash").append(secret);
+      field(storage, "Catbox account userhash").append(secret);
       const row = el("div", "gig-row");
       row.append(action("Save userhash", async () => {
         await rpc("secret", { value: secret.value });
@@ -1394,8 +1554,8 @@ function setup(ctx) {
         renderSettings();
       }, "gig-link"));
       guide.append(row);
-      const provider2 = connections.find((c) => c.id === settings.connectionId)?.provider || "";
-      guide.append(el("p", "gig-muted", supportsReference(provider2) ? "Reference images are forwarded to this provider. Results depend on the selected model; matching appearance is not guaranteed." : "This provider uses shared text instructions only. Reference conditioning is supported for OpenAI, Google Gemini, and OpenRouter."));
+      const provider = connections.find((c) => c.id === settings.connectionId)?.provider || "";
+      guide.append(el("p", "gig-muted", supportsReference(provider) ? "Reference images are forwarded to this provider. Results depend on the selected model; matching appearance is not guaranteed." : "This provider uses shared text instructions only. Reference conditioning is supported for OpenAI, Google Gemini, and OpenRouter."));
     }
     const advanced = section("Advanced");
     const provider = providers.find((p) => p.id === connections.find((c) => c.id === settings.connectionId)?.provider);
@@ -1411,7 +1571,7 @@ function setup(ctx) {
           saveSettings();
         });
       else if (schema.type === "integer" || schema.type === "number") {
-        const target = field2(advanced, `${key} override`);
+        const target = field(advanced, `${key} override`);
         handles.push(ctx.components.mountNumericInput(target, { value: typeof settings.parameters[key] === "number" ? settings.parameters[key] : null, allowEmpty: true, integer: schema.type === "integer", min: schema.min, max: schema.max, step: schema.step, placeholder: "Inherit profile", ariaLabel: `${key} override`, onChange: (value) => {
           if (value === null)
             delete settings.parameters[key];

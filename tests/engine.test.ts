@@ -1,6 +1,7 @@
 import { describe, expect, mock, test } from 'bun:test'
 import type { SpindleAPI } from 'lumiverse-spindle-types'
 import { Engine } from '../src/engine'
+import { imageOccurrences } from '../src/core'
 import { DEFAULT_SETTINGS, IDENTIFIER, type Job } from '../src/types'
 import { character } from './core.test'
 const PNG = 'data:image/png;base64,iVBORw0KGgo='
@@ -21,6 +22,54 @@ export function fixture() {
   }
   return { engine, api, create, events, store, card: () => card, edit: (patch: any) => { card = { ...card, ...patch } } }
 }
+describe('pending images', () => {
+  async function pending(count = 1) {
+    const f = fixture(), jobs: Job[] = []
+    for (let i = 1; i <= count; i++) {
+      f.api.imageGen.generate = mock(async () => ({ imageId: `i${i}`, imageUrl: `/api/v1/image-gen/results/i${i}`, imageDataUrl: PNG }))
+      const job = await f.create(); (await f.engine.load('c1')).jobs.at(-1)!.settings.review = true
+      jobs.push(await f.engine.run('c1', job.id))
+    }
+    return { ...f, jobs }
+  }
+  const both = 'Hello\n\n![Main](</api/v1/image-gen/results/i1>)\n\n![Main](</api/v1/image-gen/results/i2>)'
+  test('several attach in one write, and one undo makes them all pending again', async () => {
+    const f = await pending(2)
+    expect(await f.engine.attachPending('c1', f.jobs.map(j => j.id))).toEqual({ attached: 2, skipped: [] })
+    expect(f.card().first_mes).toBe(both); expect(f.api.characters.update).toHaveBeenCalledTimes(1)
+    await f.engine.undo('c1'); expect(f.card().first_mes).toBe('Hello')
+    expect((await f.engine.load('c1')).jobs.map(j => [j.stage, j.inserted])).toEqual([['review', false], ['review', false]])
+  })
+  test('images attach one after another although the greeting changed in between', async () => {
+    const f = await pending(2)
+    for (const job of f.jobs) await f.engine.attachPending('c1', [job.id])
+    expect(f.card().first_mes).toBe(both)
+  })
+  test('an image whose upload failed is skipped until the local copy is requested', async () => {
+    const f = await pending(); (await f.engine.load('c1')).jobs[0].settings.host = 'catbox-anon'
+    expect((await f.engine.attachPending('c1', [f.jobs[0].id])).skipped[0]).toContain('not uploaded yet'); expect(f.card().first_mes).toBe('Hello')
+    expect((await f.engine.attachPending('c1', [f.jobs[0].id], true)).attached).toBe(1)
+  })
+  test('discarded images cannot be attached, and deleting their file keeps an unrelated undo', async () => {
+    const f = await pending(2); await f.engine.attachPending('c1', [f.jobs[0].id])
+    expect((await f.engine.jobEligibility('c1', f.jobs[1].id)).local).toBe(true)
+    await f.engine.deletedLocal('c1', 'i2'); await f.engine.discard('c1', f.jobs[1].id)
+    expect((await f.engine.attachPending('c1', [f.jobs[1].id])).attached).toBe(0)
+    await expect(f.engine.discard('c1', f.jobs[0].id)).rejects.toThrow('already attached')
+    await f.engine.undo('c1'); expect(f.card().first_mes).toBe('Hello')
+  })
+  test('moving an attached image edits both greetings and undoes as one step', async () => {
+    const f = await pending(); await f.engine.attachPending('c1', [f.jobs[0].id])
+    const original = f.card().first_mes, occurrence = imageOccurrences(original)[0]
+    await f.engine.move('c1', { index: 0, original, occurrence }, { index: 1, original: 'Second' })
+    expect(f.card().first_mes.trim()).toBe('Hello'); expect(f.card().alternate_greetings[0]).toBe(`Second\n\n${occurrence.markup}`)
+    await f.engine.undo('c1'); expect(f.card().first_mes).toBe(original); expect(f.card().alternate_greetings).toEqual(['Second'])
+  })
+  test('undo records saved by earlier versions still work', async () => {
+    const f = fixture(); f.store.set('characters/c1.json', { guide: { style: '' }, jobs: [], undo: { index: 0, before: 'Before', after: 'Hello' } })
+    await f.engine.undo('c1'); expect(f.card().first_mes).toBe('Before')
+  })
+})
 describe('image job lifecycle', () => {
   test('uses independent image profile, local persistence, and an isolated greeting patch', async () => {
     const f = fixture(), job = await f.create(); const done = await f.engine.run('c1', job.id)

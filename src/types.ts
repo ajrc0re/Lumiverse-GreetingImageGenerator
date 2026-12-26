@@ -23,8 +23,14 @@ export interface Job {
   prompt?: Prompt; imageId?: string; localUrl?: string; publicUrl?: string;
   accountFingerprint?: string; error?: string; stopped?: boolean; inserted?: boolean;
   generationStarted?: boolean; imageDeleted?: boolean;
+  /** Hidden by the user without being attached. The record is kept so file ownership stays verifiable. */
+  discarded?: boolean;
+  /** The pending job this one replaces once its own image is ready. */
+  replaces?: string;
 }
-export interface Undo { index: number; before: string; after: string }
+export interface Edit { index: number; before: string; after: string }
+/** `jobIds` are the results attached by this edit; undoing it makes them pending again. */
+export interface Undo { edits: Edit[]; jobIds?: string[] }
 export interface CharacterData { guide: Guide; jobs: Job[]; undo?: Undo }
 export interface ImageOccurrence { start: number; end: number; source: string; alt: string; markup: string }
 export interface Greeting { index: number; title: string; text: string; images: ImageOccurrence[] }

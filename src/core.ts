@@ -1,4 +1,4 @@
-import type { Character, Greeting, ImageOccurrence, Settings } from './types'
+import type { Character, Edit, Greeting, ImageOccurrence, Job, Settings } from './types'
 import { DEFAULT_SETTINGS } from './types'
 
 export function settingsFrom(value: unknown): Settings {
@@ -108,7 +108,9 @@ export function resolveImage(source: string, character: Character): { url?: stri
 export function insertImage(text: string, url: string, title: string, position: Settings['placement']): string {
   if (!/^(https?:\/\/|\/api\/v1\/)/i.test(url) || /[\s<>]/.test(url)) throw new Error('Unsupported image URL')
   const alt = title.replace(/[\\\[\]\r\n]/g, ' ').trim()
-  const markup = `![${alt}](<${url}>)`
+  return insertMarkup(text, `![${alt}](<${url}>)`, position)
+}
+function insertMarkup(text: string, markup: string, position: Settings['placement']): string {
   return !text ? markup : position === 'start' ? `${markup}\n\n${text}` : `${text}\n\n${markup}`
 }
 export function removeOccurrence(text: string, occurrence: ImageOccurrence): string {
@@ -119,12 +121,33 @@ export function removeOccurrence(text: string, occurrence: ImageOccurrence): str
 export function targetIndex(character: Character, index: number, original: string): number {
   const all = greetings(character)
   if (all[index]?.text === original) return index
-  throw new Error('Greeting changed or moved. The image is retained; choose Apply to a current greeting.')
+  throw new Error('Greeting changed or moved. The image is retained; choose Attach or Move to… to add it to a current greeting.')
 }
-export function greetingPatch(character: Character, index: number, text: string) {
-  if (index === 0) return { first_mes: text }
-  const alternate_greetings = [...character.alternate_greetings]; alternate_greetings[index - 1] = text
-  return { alternate_greetings }
+export function greetingPatch(character: Character, edits: Edit[]) {
+  const patch: { first_mes?: string; alternate_greetings?: string[] } = {}
+  for (const { index, after } of edits) {
+    if (index === 0) patch.first_mes = after
+    else (patch.alternate_greetings ??= [...character.alternate_greetings])[index - 1] = after
+  }
+  return patch
+}
+/** Markup to re-insert an occurrence elsewhere. Reference-style images depend on definitions left behind, so they become inline. */
+export function moveMarkup(text: string, occurrence: ImageOccurrence, character: Character, position: Settings['placement']): string {
+  if (imageOccurrences(occurrence.markup).length === 1) return insertMarkup(text, occurrence.markup, position)
+  return insertImage(text, resolveImage(occurrence.source, character).url ?? occurrence.source, occurrence.alt, position)
+}
+/** A finished image that has not been attached to a greeting or discarded. */
+export const isPending = (job: Job) => !!(job.imageId || job.publicUrl) && !job.inserted && !job.discarded && !job.imageDeleted && ['review', 'failed', 'stopped'].includes(job.stage)
+export const needsUpload = (job: Job) => job.settings.host !== 'local' && !job.publicUrl
+const prose = (text: string, images: ImageOccurrence[]) => [...images].reverse().reduce((s, o) => s.slice(0, o.start) + s.slice(o.end), text).replace(/\s+/g, ' ').trim()
+/** Finds the greeting a job was made for, ignoring image changes and following reordered greetings. An edited greeting is matched by position. */
+export function jobGreeting(all: Greeting[], job: Pick<Job, 'index' | 'original'>): Greeting | undefined {
+  const same = all[job.index]
+  if (same?.text === job.original) return same
+  const wanted = prose(job.original, imageOccurrences(job.original)), matches = (g: Greeting) => prose(g.text, g.images) === wanted
+  if (!wanted || same && matches(same)) return same
+  const moved = all.filter(matches)
+  return moved.length === 1 ? moved[0] : same
 }
 export const supportsReference = (provider: string) => ['openai', 'google_gemini', 'openrouter'].includes(provider)
 export function referenceParts(dataUrl: string) {

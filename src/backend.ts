@@ -36,6 +36,10 @@ spindle.onFrontendMessage(async (raw: unknown, userId?: string) => {
       case 'run': result = await e.run(input.characterId, input.id, input.options); break
       case 'stop': result = await e.stop(input.characterId, input.ids); break
       case 'apply': result = await e.apply(input.characterId, input.id, input.explicit); break
+      case 'attach-pending': result = await e.attachPending(input.characterId, input.ids, input.local === true); break
+      case 'move': result = await e.move(input.characterId, input.from, input.to); break
+      case 'discard': result = await e.discard(input.characterId, input.id); break
+      case 'job-eligibility': result = await e.jobEligibility(input.characterId, input.id); break
       case 'remove': result = await e.remove(input.characterId, input.index, input.original, input.occurrence); break
       case 'undo': result = await e.undo(input.characterId); break
       case 'eligibility': result = await e.fileEligibility(input.characterId, input.source); break
