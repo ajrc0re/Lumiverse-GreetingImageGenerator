@@ -125,8 +125,14 @@ jobs:
             exit 1
           fi
 
+          # Without a notes file for this exact version, GitHub generates the notes.
+          notes=(--generate-notes)
+          if [[ -f ".github/release-notes/$tag.md" ]]; then
+            notes=(--notes-file ".github/release-notes/$tag.md")
+          fi
+
           gh release create "$tag" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "Lumiverse Greeting Image Generator $tag" \
-            --generate-notes
+            "${notes[@]}"
