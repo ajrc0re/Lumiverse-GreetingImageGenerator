@@ -23,9 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # A pull request is checked out as a merge commit, whose first parent is the base branch.
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Check versions
         run: |
@@ -40,7 +42,8 @@ jobs:
             exit 1
           fi
 
-      - name: Check that the pull request bumps the version
+      # Only dist and spindle.json reach users, so other changes need no new release.
+      - name: Check that changes for users bump the version
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,9 +51,13 @@ jobs:
         run: |
           version=$(jq -r .version spindle.json)
           base=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/spindle.json?ref=$BASE_REF" | jq -r .version)
+          if [[ $version == "$base" ]] && git diff --quiet HEAD^1 HEAD -- dist spindle.json; then
+            echo "Nothing that ships to users changed, so the version can stay at $version."
+            exit 0
+          fi
           newest=$(printf '%s\n' "$base" "$version" | sort -V | tail -n 1)
           if [[ $version == "$base" || $newest != "$version" ]]; then
-            echo "::error file=spindle.json::Version '$version' must be higher than '$base' on $BASE_REF."
+            echo "::error file=spindle.json::Version '$version' must be higher than '$base' on $BASE_REF, because dist or spindle.json changed."
             exit 1
           fi
 
