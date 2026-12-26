@@ -40,6 +40,10 @@ __export(exports_core, {
   greetings: () => greetings,
   imageOccurrences: () => imageOccurrences,
   insertImage: () => insertImage,
+  isPending: () => isPending,
+  jobGreeting: () => jobGreeting,
+  moveMarkup: () => moveMarkup,
+  needsUpload: () => needsUpload,
   referenceParts: () => referenceParts,
   removeOccurrence: () => removeOccurrence,
   resolveImage: () => resolveImage,
@@ -218,7 +222,9 @@ function insertImage(text, url, title, position) {
   if (!/^(https?:\/\/|\/api\/v1\/)/i.test(url) || /[\s<>]/.test(url))
     throw new Error("Unsupported image URL");
   const alt = title.replace(/[\\\[\]\r\n]/g, " ").trim();
-  const markup = `![${alt}](<${url}>)`;
+  return insertMarkup(text, `![${alt}](<${url}>)`, position);
+}
+function insertMarkup(text, markup, position) {
   return !text ? markup : position === "start" ? `${markup}
 
 ${text}` : `${text}
@@ -235,14 +241,32 @@ function targetIndex(character, index, original) {
   const all = greetings(character);
   if (all[index]?.text === original)
     return index;
-  throw new Error("Greeting changed or moved. The image is retained; choose Apply to a current greeting.");
+  throw new Error("Greeting changed or moved. The image is retained; choose Attach or Move to\u2026 to add it to a current greeting.");
 }
-function greetingPatch(character, index, text) {
-  if (index === 0)
-    return { first_mes: text };
-  const alternate_greetings = [...character.alternate_greetings];
-  alternate_greetings[index - 1] = text;
-  return { alternate_greetings };
+function greetingPatch(character, edits) {
+  const patch = {};
+  for (const { index, after } of edits) {
+    if (index === 0)
+      patch.first_mes = after;
+    else
+      (patch.alternate_greetings ??= [...character.alternate_greetings])[index - 1] = after;
+  }
+  return patch;
+}
+function moveMarkup(text, occurrence, character, position) {
+  if (imageOccurrences(occurrence.markup).length === 1)
+    return insertMarkup(text, occurrence.markup, position);
+  return insertImage(text, resolveImage(occurrence.source, character).url ?? occurrence.source, occurrence.alt, position);
+}
+function jobGreeting(all, job) {
+  const same = all[job.index];
+  if (same?.text === job.original)
+    return same;
+  const wanted = prose(job.original, imageOccurrences(job.original)), matches = (g) => prose(g.text, g.images) === wanted;
+  if (!wanted || same && matches(same))
+    return same;
+  const moved = all.filter(matches);
+  return moved.length === 1 ? moved[0] : same;
 }
 function referenceParts(dataUrl) {
   const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\r\n]+)$/.exec(dataUrl);
@@ -252,7 +276,7 @@ function referenceParts(dataUrl) {
     throw new Error("Image must be smaller than 20 MB");
   return { mimeType: match[1], data: match[2] };
 }
-var supportsReference = (provider) => ["openai", "google_gemini", "openrouter"].includes(provider);
+var isPending = (job) => !!(job.imageId || job.publicUrl) && !job.inserted && !job.discarded && !job.imageDeleted && ["review", "failed", "stopped"].includes(job.stage), needsUpload = (job) => job.settings.host !== "local" && !job.publicUrl, prose = (text, images) => [...images].reverse().reduce((s, o) => s.slice(0, o.start) + s.slice(o.end), text).replace(/\s+/g, " ").trim(), supportsReference = (provider) => ["openai", "google_gemini", "openrouter"].includes(provider);
 var init_core = __esm(() => {
   init_types();
 });
@@ -330,6 +354,9 @@ class Engine {
           job.stopped = true;
           job.error = "Interrupted by an extension restart. Review before retrying; a provider request may have completed.";
         }
+      const legacy = saved.undo;
+      if (legacy && !saved.undo.edits)
+        saved.undo = { edits: [{ index: legacy.index, before: legacy.before, after: legacy.after }] };
       if (!this.data.has(id))
         this.data.set(id, saved);
     }
@@ -337,7 +364,7 @@ class Engine {
   }
   async persist(id) {
     const value = this.data.get(id);
-    const active = value.jobs.filter((j) => ["queued", "preparing", "generating", "uploading", "saving"].includes(j.stage));
+    const active = value.jobs.filter((j) => isPending(j) || ["queued", "preparing", "generating", "uploading", "saving"].includes(j.stage));
     const recent = value.jobs.filter((j) => !active.includes(j)).slice(-50);
     value.jobs = [...active, ...recent].sort((a, b) => a.createdAt - b.createdAt);
     const snapshot = structuredClone(value);
@@ -517,10 +544,24 @@ class Engine {
       throw new Error("Character no longer exists");
     return char;
   }
+  async commit(char, edits, attached = []) {
+    await this.api.characters.update(char.id, greetingPatch(char, edits), this.userId);
+    const data = await this.load(char.id);
+    data.undo = { edits, jobIds: attached.filter((j) => !j.inserted).map((j) => j.id) };
+    for (const job of attached) {
+      job.inserted = true;
+      job.stopped = false;
+      job.error = undefined;
+      job.stage = "complete";
+    }
+    await this.persist(char.id);
+    for (const job of attached)
+      this.changed(structuredClone(job));
+  }
   async apply(characterId, id, explicit) {
     return this.serial(async () => {
       const job = await this.find(characterId, id);
-      if (job.imageDeleted)
+      if (job.imageDeleted || job.discarded)
         throw new Error("This image was permanently deleted");
       if (job.inserted && !explicit)
         return structuredClone(job);
@@ -535,32 +576,73 @@ class Engine {
       const url = explicit?.local ? job.localUrl : job.publicUrl || job.localUrl;
       if (!url)
         throw new Error("There is no saved image to insert");
-      const after = insertImage(original, url, job.title, job.settings.placement);
-      await this.stage(job, "saving");
-      if (!explicit && this.stopped.has(id)) {
-        await this.stage(job, "stopped");
-        return structuredClone(job);
+      const title = index === job.index ? job.title : greetings(char)[index].title;
+      const after = insertImage(original, url, title, job.settings.placement);
+      if (!explicit) {
+        await this.stage(job, "saving");
+        if (this.stopped.has(id)) {
+          await this.stage(job, "stopped");
+          return structuredClone(job);
+        }
       }
-      await this.api.characters.update(characterId, greetingPatch(char, index, after), this.userId);
-      const data = await this.load(characterId);
-      data.undo = { index, before: original, after };
-      job.inserted = true;
-      job.stopped = false;
-      job.error = undefined;
-      await this.stage(job, "complete");
+      await this.commit(char, [{ index, before: original, after }], [job]);
       return structuredClone(job);
+    });
+  }
+  async attachPending(characterId, ids, local = false) {
+    return this.serial(async () => {
+      const char = await this.character(characterId), all = greetings(char);
+      const edits = new Map, attached = [], skipped = [];
+      for (const id of new Set(ids)) {
+        const job = await this.find(characterId, id);
+        if (!isPending(job)) {
+          skipped.push(`${job.title}: this image is no longer pending`);
+          continue;
+        }
+        const target = jobGreeting(all, job);
+        if (!target) {
+          skipped.push(`${job.title}: the greeting no longer exists. Use Move to\u2026 to choose another`);
+          continue;
+        }
+        if (needsUpload(job) && !local) {
+          skipped.push(`${job.title}: not uploaded yet. Retry the upload or attach the local copy`);
+          continue;
+        }
+        const url = local ? job.localUrl : job.publicUrl || job.localUrl;
+        if (!url) {
+          skipped.push(`${job.title}: there is no saved image to insert`);
+          continue;
+        }
+        const edit = edits.get(target.index) ?? { index: target.index, before: target.text, after: target.text };
+        edit.after = insertImage(edit.after, url, target.index === job.index ? job.title : target.title, job.settings.placement);
+        edits.set(target.index, edit);
+        attached.push(job);
+      }
+      if (attached.length)
+        await this.commit(char, [...edits.values()], attached);
+      return { attached: attached.length, skipped };
     });
   }
   async remove(characterId, index, original, occurrence) {
     return this.serial(async () => {
       const char = await this.character(characterId);
       targetIndex(char, index, original);
-      const after = removeOccurrence(original, occurrence);
-      await this.api.characters.update(characterId, greetingPatch(char, index, after), this.userId);
-      const data = await this.load(characterId);
-      data.undo = { index, before: original, after };
-      await this.persist(characterId);
+      await this.commit(char, [{ index, before: original, after: removeOccurrence(original, occurrence) }]);
       return { ...resolveImage(occurrence.source, char), source: occurrence.source };
+    });
+  }
+  async move(characterId, from, to) {
+    return this.serial(async () => {
+      if (from.index === to.index)
+        throw new Error("Choose a different greeting");
+      const char = await this.character(characterId);
+      targetIndex(char, from.index, from.original);
+      targetIndex(char, to.index, to.original);
+      const { placement } = await this.settings();
+      await this.commit(char, [
+        { index: from.index, before: from.original, after: removeOccurrence(from.original, from.occurrence) },
+        { index: to.index, before: to.original, after: moveMarkup(to.original, from.occurrence, char, placement) }
+      ]);
     });
   }
   async undo(characterId) {
@@ -568,13 +650,39 @@ class Engine {
       const data = await this.load(characterId);
       if (!data.undo)
         throw new Error("Nothing to undo");
-      const { index, before, after } = data.undo;
+      const { edits, jobIds } = data.undo;
       const char = await this.character(characterId);
-      targetIndex(char, index, after);
-      await this.api.characters.update(characterId, greetingPatch(char, index, before), this.userId);
+      edits.forEach((e) => targetIndex(char, e.index, e.after));
+      await this.api.characters.update(characterId, greetingPatch(char, edits.map((e) => ({ index: e.index, before: e.after, after: e.before }))), this.userId);
+      for (const job of data.jobs)
+        if (jobIds?.includes(job.id)) {
+          job.inserted = false;
+          job.stage = "review";
+        }
       delete data.undo;
       await this.persist(characterId);
     });
+  }
+  async discard(characterId, id) {
+    const job = await this.find(characterId, id);
+    if (job.inserted)
+      throw new Error("This image is already attached. Remove it from the greeting instead.");
+    job.discarded = true;
+    await this.persist(characterId);
+  }
+  async ownership(job, data) {
+    const image = job.imageId && !job.imageDeleted ? await this.api.images.get(job.imageId, { onlyOwned: true, userId: this.userId }) : null;
+    const secret = await this.api.enclave.get("catbox_userhash", this.userId);
+    return {
+      local: !!image && data.guide.referenceId !== job.imageId && image.owner_extension_identifier === IDENTIFIER,
+      catbox: !!job.publicUrl && !!secret && job.accountFingerprint === await fingerprint(secret),
+      jobId: job.id,
+      imageId: job.imageId,
+      publicUrl: job.publicUrl
+    };
+  }
+  async jobEligibility(characterId, id) {
+    return this.ownership(await this.find(characterId, id), await this.load(characterId));
   }
   async fileEligibility(characterId, source) {
     const char = await this.character(characterId);
@@ -582,15 +690,9 @@ class Engine {
     const data = await this.load(characterId);
     const job = [...data.jobs].reverse().find((j) => !j.imageDeleted && (j.publicUrl === source || !!resolved.imageId && j.imageId === resolved.imageId));
     if (!job)
-      return { local: false, catbox: false };
-    const image = job.imageId ? await this.api.images.get(job.imageId, { onlyOwned: true, userId: this.userId }) : null;
-    const secret = await this.api.enclave.get("catbox_userhash", this.userId);
-    return {
-      local: !!resolved.imageId && data.guide.referenceId !== resolved.imageId && image?.owner_extension_identifier === IDENTIFIER,
-      catbox: !!job.publicUrl && source === job.publicUrl && !!secret && job.accountFingerprint === await fingerprint(secret),
-      jobId: job.id,
-      imageId: resolved.imageId
-    };
+      return { local: false, catbox: false, jobId: undefined, imageId: undefined };
+    const owned = await this.ownership(job, data);
+    return { ...owned, local: owned.local && !!resolved.imageId, catbox: owned.catbox && source === job.publicUrl, imageId: resolved.imageId };
   }
   async deletePublic(characterId, source) {
     const eligible = await this.fileEligibility(characterId, source);
@@ -600,7 +702,8 @@ class Engine {
     const job = await this.find(characterId, eligible.jobId);
     job.publicUrl = undefined;
     const data = await this.load(characterId);
-    delete data.undo;
+    if (data.undo?.edits.some((e) => e.before.includes(source) || e.after.includes(source)))
+      delete data.undo;
     await this.persist(characterId);
   }
   async deletedLocal(characterId, imageId) {
@@ -610,7 +713,11 @@ class Engine {
         job.imageDeleted = true;
     if (data.guide.referenceId === imageId)
       delete data.guide.referenceId;
-    delete data.undo;
+    if (data.undo) {
+      const char = await this.character(characterId);
+      if (data.undo.edits.some((e) => [e.before, e.after].some((text) => imageOccurrences(text).some((o) => resolveImage(o.source, char).imageId === imageId))))
+        delete data.undo;
+    }
     await this.persist(characterId);
   }
   async attach(input) {
@@ -702,6 +809,18 @@ spindle.onFrontendMessage(async (raw, userId) => {
         break;
       case "apply":
         result = await e.apply(input.characterId, input.id, input.explicit);
+        break;
+      case "attach-pending":
+        result = await e.attachPending(input.characterId, input.ids, input.local === true);
+        break;
+      case "move":
+        result = await e.move(input.characterId, input.from, input.to);
+        break;
+      case "discard":
+        result = await e.discard(input.characterId, input.id);
+        break;
+      case "job-eligibility":
+        result = await e.jobEligibility(input.characterId, input.id);
         break;
       case "remove":
         result = await e.remove(input.characterId, input.index, input.original, input.occurrence);

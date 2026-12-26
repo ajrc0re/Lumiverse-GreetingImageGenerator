@@ -17,6 +17,12 @@ bun test tests
 bun run build
 ```
 
+Build with the Bun version in `.bun-version`; other versions can bundle the same source differently. `bunx bun@$(cat .bun-version) run build` uses it without changing your installed Bun.
+
+### Releasing
+
+Every pull request raises the version in `spindle.json` and `package.json` and commits the rebuilt `dist` files. The Release workflow checks this along with the types and tests. Merging to `main` publishes the new version as a GitHub release.
+
 The isolated UI preview runs with `bun run preview` at `http://127.0.0.1:4318`. It uses in-memory sample characters, simulated generations, and lightweight stand-ins for Lumiverse’s mounted form components. It does not contact image providers or Catbox. Real host components are used in the installed extension.
 
 Local-network HTTP access is supported. Frontend request IDs use `crypto.getRandomValues()`, which works without HTTPS. **Copy image link** falls back to the browser's legacy copy action or a selectable link when the Clipboard API is unavailable. Server-side image job IDs and Catbox credential hashing remain in the Bun backend.
@@ -29,6 +35,18 @@ Local-network HTTP access is supported. Frontend request IDs use `crypto.getRand
 4. Click a greeting’s **+**, or enable **Multiselect**, select greetings, and choose **Generate selected**. One image is generated for each selected greeting, sequentially. A batch accepts up to 50 greetings.
 
 Images are stored locally and appended to greetings by default. Settings can put them first, require image review, or require prompt review. **View/edit image prompt** prepares a prompt without generating an image; saving it lets the next generation reuse the edited text without another parser call.
+
+### Pending images
+
+With **Review images before adding them** enabled, each result waits on its greeting's card until you decide. Several images can be pending at once.
+
+- **Attach** adds the image to the greeting it was generated for. If the greetings were reordered, it follows the greeting's text; if the text was edited, it uses the greeting's position.
+- **Regenerate** creates a new image and then deletes the old one, including its file. If generation fails, the old image stays.
+- **Generate another** adds an image and keeps the pending ones.
+- **Move to…** attaches the image to a different greeting. For an attached image, open its preview and choose **Move to another greeting…**.
+- **×** deletes the pending image.
+
+**Regenerate** and **Generate another** reuse the image's prompt with your current settings and ignore a seed override, so the result differs. Use **+** for a freshly written prompt. In **Multiselect**, **Attach all** attaches every pending image of the selected greetings. One undo reverses it and makes the images pending again.
 
 Search explicitly by **Text** or **Title**, and filter by image presence. **Select all** selects the filtered greetings; previously selected hidden greetings remain selected and are counted. Image previews, confirmations, prompt editing, and recovery actions stay within the drawer.
 
@@ -52,17 +70,17 @@ Save shared appearance/style instructions per character. Choose the avatar, an e
 
 Catbox links are public. Some networks block Catbox; it is not an availability guarantee or a backup service. Its commercial hotlinking restrictions also apply. See [Catbox’s API](https://catbox.moe/tools.php) and [FAQ](https://catbox.moe/faq.php).
 
-An upload failure keeps the local image. **Retry upload** resumes uploading; **Use local** inserts the saved local result without generating again. Recent history stores metadata only, retaining 50 finished records per character plus pending jobs. Pruning records does not delete images.
+An upload failure keeps the local image. **Retry upload** resumes uploading; **Attach local copy** inserts the saved local result without generating again. Recent history stores metadata only, retaining 50 finished records per character plus pending images and jobs. Pruning records does not delete images.
 
 ### Removal and undo
 
 The image’s × removes exactly that occurrence after confirmation. **Undo last image edit** restores the previous image edit for that character only if the greeting has not subsequently changed.
 
-Permanent deletion is a separate opt-in for recorded extension-owned assets. Local deletion uses Lumiverse’s `unused=true` guard and retains files still referenced elsewhere. A currently selected set reference is not eligible. Catbox deletion requires the matching authenticated account and breaks all shared links to that file. Existing unowned links are never deleted. Removing a Catbox link or its public file does not delete the local backup. Deleting a local file does not delete its Catbox copy. Successful permanent deletion clears undo.
+Removing an image also deletes its stored file by default when the extension created that file; clear the checkbox to keep it. Local deletion uses Lumiverse’s `unused=true` guard and retains files still referenced elsewhere. A currently selected set reference is not eligible. Catbox deletion requires the matching authenticated account and breaks all shared links to that file. Existing unowned links are never deleted. Removing a Catbox link or its public file does not delete the local backup. Deleting a local file does not delete its Catbox copy. Deleting a pending image removes both its local file and its authenticated Catbox copy. Permanent deletion clears undo when undoing would restore the deleted image.
 
 ### Reliability and boundaries
 
-Each job captures its original character, greeting text/index, image settings, prompt, and style/reference. Before writing, the extension re-fetches the character and checks the greeting. Edits or reordering cause a retained result with an **Apply to greeting…** action. Writes affect only the main greeting or a freshly read alternate-greeting array; the host API does not offer an atomic compare-and-swap, so simultaneous external saves cannot be made fully transactional by an extension.
+Each job captures its original character, greeting text/index, image settings, prompt, and style/reference. Before writing, the extension re-fetches the character and checks the greeting. If it changed during generation, the result is kept as a pending image. Writes affect only the main greeting or a freshly read alternate-greeting array; the host API does not offer an atomic compare-and-swap, so simultaneous external saves cannot be made fully transactional by an extension.
 
 Closing the drawer leaves the queue running. **Stop** prevents new jobs and further insertion; supported streams are aborted. A provider that cannot be cancelled may finish and charge for its request; the returned image is retained locally. A save already accepted by the host cannot be recalled. Browser reload or extension restart never automatically resubmits pending paid requests. Review retained results and explicitly retry uncertain generations; repeating them can incur another charge.
 

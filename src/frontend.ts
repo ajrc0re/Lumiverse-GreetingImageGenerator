@@ -2,11 +2,11 @@ import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import { createRequestId, copyText } from './browser-compat'
 import { watchActiveCharacter, type ActiveCharacter } from './active-character'
 import style from './styles.css' with { type: 'text' }
-import { greetings, resolveImage, settingsFrom, supportsReference } from './core'
+import { greetings, isPending, jobGreeting, needsUpload, resolveImage, settingsFrom, supportsReference } from './core'
 import { blobDataUrl, hostRequest, localDataUrl, prepareNative } from './native'
 import { DEFAULT_SETTINGS, REQUIRED, type Character, type CharacterData, type Connection, type Greeting, type Guide, type ImageOccurrence, type Job, type NativeSettings, type Prompt, type Provider, type Settings } from './types'
 
-const labels: Record<Job['stage'], string> = { queued: 'Queued', preparing: 'Preparing prompt', generating: 'Generating', uploading: 'Uploading', saving: 'Saving', review: 'Ready to add', complete: 'Complete', failed: 'Failed', stopped: 'Stopped' }
+const labels: Record<Job['stage'], string> = { queued: 'Queued', preparing: 'Preparing prompt', generating: 'Generating', uploading: 'Uploading', saving: 'Saving', review: 'Pending', complete: 'Complete', failed: 'Failed', stopped: 'Stopped' }
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = '', text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag); node.className = cls; if (text !== undefined) node.textContent = text; return node
 }
@@ -116,7 +116,15 @@ export function setup(ctx: SpindleFrontendContext) {
   function visibleGreetings() {
     return character ? greetings(character).filter(g => (filter === 'all' || (filter === 'without' ? !g.images.length : !!g.images.length)) && (field === 'title' ? g.title : g.text).toLowerCase().includes(query.toLowerCase())) : []
   }
-  function currentJob(g: Greeting) { return [...data.jobs].reverse().find(j => j.index === g.index && !j.imageDeleted) }
+  function jobsByGreeting(all: Greeting[]) {
+    const result = new Map<number, Job[]>()
+    for (const job of data.jobs) {
+      if (job.imageDeleted || job.discarded) continue
+      const index = jobGreeting(all, job)?.index
+      if (index !== undefined) result.set(index, [...result.get(index) ?? [], job])
+    }
+    return result
+  }
   function renderGreetings() {
     const scroll = greetingPage.scrollTop; greetingPage.replaceChildren()
     if (!permitted()) {
@@ -127,6 +135,7 @@ export function setup(ctx: SpindleFrontendContext) {
       const box = el('div', 'gig-empty'); box.append(el('div', 'gig-empty-symbol', '▧'), el('h2', '', loading ? 'Loading greetings…' : 'No character selected'), el('p', '', 'Open a character’s chat to illustrate its greetings.')); greetingPage.append(box); return
     }
     const char = character, all = greetings(char), visible = visibleGreetings()
+    const jobs = jobsByGreeting(all), pendingFor = (g: Greeting) => (jobs.get(g.index) ?? []).filter(isPending)
     const heading = el('div', 'gig-heading'), headingText = el('div', 'gig-grow')
     if (char.image_id) heading.append(image(`/api/v1/images/${char.image_id}?size=sm`, '', 'gig-avatar'))
     headingText.append(el('h2', '', char.name), el('span', 'gig-muted', `${all.length} greetings · ${all.filter(g => g.images.length).length} illustrated`)); heading.append(headingText); greetingPage.append(heading)
@@ -140,7 +149,9 @@ export function setup(ctx: SpindleFrontendContext) {
     if (multi) {
       const row = el('div', 'gig-row'), hidden = [...selected].filter(i => !visible.some(g => g.index === i)).length
       row.append(action('Select all', () => { visible.forEach(g => selected.add(g.index)); renderGreetings() }), action('Clear selection', () => { selected.clear(); renderGreetings() }), el('span', 'gig-muted', `${selected.size} selected${hidden ? ` · ${hidden} hidden` : ''}`))
-      const generate = action(`Generate selected (${selected.size})`, () => startBatch(all.filter(g => selected.has(g.index))), 'gig-primary'); generate.disabled = running || !selected.size || !active.chatId; row.append(generate); tools.append(row)
+      const generate = action(`Generate selected (${selected.size})`, () => startBatch(all.filter(g => selected.has(g.index))), 'gig-primary'); generate.disabled = running || !selected.size || !active.chatId; row.append(generate)
+      const waiting = all.filter(g => selected.has(g.index)).flatMap(pendingFor)
+      const attachAll = action(`Attach all (${waiting.length})`, () => attachPending(waiting, char)); attachAll.disabled = running || !waiting.length; attachAll.title = 'Attach every pending image of the selected greetings'; row.append(attachAll); tools.append(row)
     }
     const utility = el('div', 'gig-row'); utility.append(action('Refresh greetings', loadCharacter, 'gig-link'))
     if (data.undo) utility.append(action('Undo last image edit', async () => { await rpc('undo', { characterId: char.id }); await loadCharacter(); notify('Last image edit undone.') }, 'gig-link'))
@@ -151,8 +162,8 @@ export function setup(ctx: SpindleFrontendContext) {
       const card = el('article', `gig-card${selected.has(greeting.index) ? ' is-selected' : ''}`), head = el('div', 'gig-card-header')
       if (multi) { const check = checkbox('', selected.has(greeting.index), value => { if (value) selected.add(greeting.index); else selected.delete(greeting.index); renderGreetings() }); check.querySelector('input')!.setAttribute('aria-label', `Select ${greeting.title}`); head.append(check) }
       head.append(el('span', 'gig-number', String(greeting.index + 1).padStart(2, '0')), el('h3', '', greeting.title))
-      const job = currentJob(greeting)
-      if (job) { const status = el('span', `gig-status ${['generating', 'preparing', 'uploading', 'saving'].includes(job.stage) ? 'busy' : job.stage}`, labels[job.stage]); status.setAttribute('aria-live', 'polite'); head.append(status) }
+      const job = jobs.get(greeting.index)?.at(-1), waiting = pendingFor(greeting)
+      if (job) { const status = el('span', `gig-status ${['generating', 'preparing', 'uploading', 'saving'].includes(job.stage) ? 'busy' : job.stage}`, waiting.length && ['review', 'complete'].includes(job.stage) ? `${waiting.length} pending` : labels[job.stage]); status.setAttribute('aria-live', 'polite'); head.append(status) }
       card.append(head)
       // Plain text previews are intentional: card-authored HTML never executes.
       let preview = greeting.text
@@ -173,38 +184,49 @@ export function setup(ctx: SpindleFrontendContext) {
       const editPrompt = action('View/edit image prompt', () => prepareForReview(greeting), 'gig-link'); editPrompt.disabled = running || !active.chatId
       const attach = action('Attach image', () => attachImage(char, greeting), 'gig-link'); attach.disabled = running
       actions.append(editPrompt, attach); card.append(actions)
-      if (job?.error) card.append(el('p', 'gig-muted', job.error))
-      if (job && ['review', 'failed', 'stopped', 'queued'].includes(job.stage)) card.append(recovery(job, char))
+      if (waiting.length) {
+        const section = el('div', 'gig-recovery'), top = el('div', 'gig-row')
+        const another = action('Generate another', () => generateAgain(waiting.at(-1)!, false)); another.disabled = running || !active.chatId; another.title = 'Create an additional image and keep the pending ones'
+        top.append(el('span', 'gig-grow gig-muted', `Pending ${waiting.length === 1 ? 'image' : `images (${waiting.length})`}`), another)
+        section.append(top, ...waiting.map(j => pendingItem(j, char, all))); card.append(section)
+      }
+      if (job && !isPending(job) && !job.inserted && ['failed', 'stopped', 'queued'].includes(job.stage)) card.append(recovery(job))
       list.append(card)
     }
     greetingPage.append(list)
-    const old = data.jobs.filter(j => !j.imageDeleted && j.imageId && !j.inserted && !visible.some(g => currentJob(g)?.id === j.id))
+    const old = data.jobs.filter(j => isPending(j) && !visible.some(g => jobs.get(g.index)?.includes(j)))
     if (old.length) {
-      const section = el('details', 'gig-section'); section.append(el('summary', '', `Saved results (${old.length})`))
-      for (const job of old) { const block = el('div', 'gig-card'); block.append(el('h3', '', job.title), recovery(job, char)); section.append(block) }
+      const section = el('details', 'gig-section'); section.append(el('summary', '', `Other pending images (${old.length})`))
+      for (const job of old) { const block = el('div', 'gig-card'); block.append(el('h3', '', job.title), pendingItem(job, char, all)); section.append(block) }
       greetingPage.append(section)
     }
     greetingPage.scrollTop = scroll; renderBatch()
   }
-  function recovery(job: Job, char: Character) {
+  /** A job that has no image yet. */
+  function recovery(job: Job) {
     const panel = el('div', 'gig-recovery'), row = el('div', 'gig-row')
-    if (job.imageId || job.publicUrl) {
-      if (job.localUrl || job.publicUrl) {
-        const url = job.publicUrl || job.localUrl!
-        const thumb = action('', () => { const preview = sheet(`Image preview · ${job.title}`); preview.panel.append(image(url, job.title)) }, 'gig-review-preview')
-        thumb.setAttribute('aria-label', `Preview saved image for ${job.title}`); thumb.title = 'View full-size image'
-        thumb.append(image(url, 'Saved result')); panel.append(thumb)
-      }
-      const add = action('Apply to greeting…', () => applyResult(job, char)); add.disabled = running; row.append(add)
-      if (!job.publicUrl && job.settings.host !== 'local') {
-        const retry = action('Retry upload', () => retryJobs([job])); retry.disabled = running; row.append(retry)
-        const local = action('Use local', () => applyResult(job, char, true)); local.disabled = running; row.append(local)
-      }
-      if (job.imageId) row.append(action('Use as set reference', async () => { await saveGuide({ ...data.guide, referenceId: job.imageId }); renderSettings(); notify('Set reference selected.') }, 'gig-link'))
-    } else {
-      const retry = action(job.prompt ? 'Generate image' : 'Retry prompt', () => retryJobs([job])); retry.disabled = running; row.append(retry)
-    }
-    panel.append(row); return panel
+    if (job.error) panel.append(el('p', 'gig-muted', job.error))
+    const retry = action(job.prompt ? 'Generate image' : 'Retry prompt', () => retryJobs([job])); retry.disabled = running
+    const dismiss = action('Dismiss', async () => { await rpc('discard', { characterId: job.characterId, id: job.id }); await loadCharacter() }, 'gig-link'); dismiss.disabled = running
+    row.append(retry, dismiss); panel.append(row); return panel
+  }
+  function pendingItem(job: Job, char: Character, all: Greeting[]) {
+    const item = el('div', 'gig-pending'), tile = el('div', 'gig-image'), body = el('div', 'gig-grow'), row = el('div', 'gig-row')
+    const url = job.publicUrl || job.localUrl || `/api/v1/images/${encodeURIComponent(job.imageId!)}`
+    const view = action('', () => { sheet(`Image preview · ${job.title}`).panel.append(image(url, job.title)) }); view.className = ''
+    view.setAttribute('aria-label', `Preview pending image for ${job.title}`); view.title = 'View full-size image'; view.append(image(url, 'Pending image'))
+    const remove = action('×', () => deletePending(job)); remove.className = 'gig-remove'; remove.setAttribute('aria-label', 'Delete this pending image'); remove.disabled = running
+    tile.append(view, remove)
+    const add = (text: string, title: string, fn: () => unknown, cls = '') => { const b = action(text, fn, cls); b.title = title; b.disabled = running; row.append(b); return b }
+    if (needsUpload(job)) {
+      add('Retry upload', 'Upload this image again', () => retryJobs([job]), 'gig-primary')
+      add('Attach local copy', 'Attach the copy stored on this server', () => attachPending([job], char, true))
+    } else add('Attach', 'Attach to the greeting this image was generated for', () => attachPending([job], char), 'gig-primary')
+    const again = add('Regenerate', 'Generate a new image, then delete this one', () => generateAgain(job, true)); again.disabled ||= !active.chatId || !jobGreeting(all, job)
+    if (all.length > 1) add('Move to…', 'Attach to a different greeting', () => movePending(job, char))
+    if (job.imageId) add('Use as set reference', 'Guide future images with this one', async () => { await saveGuide({ ...data.guide, referenceId: job.imageId }); renderSettings(); notify('Set reference selected.') }, 'gig-link')
+    if (job.error) body.append(el('p', 'gig-muted', job.error))
+    body.append(row); item.append(tile, body); return item
   }
   function sheet(title: string) {
     closeSheet?.(); const previous = document.activeElement as HTMLElement | null
@@ -263,14 +285,47 @@ export function setup(ctx: SpindleFrontendContext) {
       if (character?.id !== char.id) return
       await saveGuide({ ...data.guide, referenceId }); renderSettings(); s.close(); notify('Set reference selected.')
     }))
+    if (greetings(char).length > 1) {
+      const move = action('Move to another greeting…', () => chooseGreeting('Move image to another greeting', 'Move image', char, greeting.index, async (index, original) => {
+        await rpc('move', { characterId: char.id, from: { index: greeting.index, original: greeting.text, occurrence }, to: { index, original } })
+      })); move.disabled = running; row.append(move)
+    }
     s.panel.append(row)
+  }
+  async function deleteLocalFile(characterId: string, imageId: string) {
+    const { deleted } = await hostRequest<{ deleted: boolean }>(`/images/${encodeURIComponent(imageId)}?unused=true`, 'DELETE')
+    if (deleted) await rpc('deleted-local', { characterId, imageId })
+    return deleted
+  }
+  /** Deletes a pending image. Files go first, so a failed deletion leaves the image listed for another try. */
+  async function discardPending(job: Job, permanent: boolean) {
+    let kept = ''
+    if (permanent) {
+      const owned = await rpc<{ local: boolean; catbox: boolean; imageId?: string; publicUrl?: string }>('job-eligibility', { characterId: job.characterId, id: job.id })
+      if (owned.catbox) await rpc('delete-public', { characterId: job.characterId, source: owned.publicUrl })
+      else if (owned.publicUrl) kept = ' The public copy cannot be deleted by this extension.'
+      if (owned.local && owned.imageId) { if (!await deleteLocalFile(job.characterId, owned.imageId)) kept += ' The local file is still used elsewhere and was kept.' }
+      else if (owned.imageId) kept += ' The local file was kept because it is the set reference or its ownership could not be verified.'
+    }
+    await rpc('discard', { characterId: job.characterId, id: job.id })
+    return kept
+  }
+  function deletePending(job: Job) {
+    const s = sheet('Delete pending image'), row = el('div', 'gig-actions'); let permanent = true
+    s.panel.append(el('p', '', 'Delete this pending image? It has not been attached, so the greeting will not change.'),
+      checkbox('Also delete the file saved on disk', true, value => { permanent = value }), el('p', 'gig-muted', 'Permanent deletion cannot be undone. An image uploaded to your Catbox account is deleted there too.'))
+    row.append(action('Cancel', s.close), action('Delete image', async () => {
+      await requirePermissions()
+      const kept = await discardPending(job, permanent)
+      s.close(); await loadCharacter(); notify(`Pending image deleted.${permanent ? kept : ' The saved file was kept.'}`)
+    }, 'gig-danger')); s.panel.append(row)
   }
   async function removeImage(char: Character, greeting: Greeting, occurrence: ImageOccurrence) {
     const eligible = await rpc<{ local: boolean; catbox: boolean; imageId?: string }>('eligibility', { characterId: char.id, source: occurrence.source })
-    const s = sheet('Remove image'), row = el('div', 'gig-actions'); let permanent = false
+    const s = sheet('Remove image'), row = el('div', 'gig-actions'); let permanent = eligible.local || eligible.catbox
     s.panel.append(el('p', '', 'Remove this image occurrence from the greeting? Other image occurrences and the greeting text will remain.'))
     if (eligible.local || eligible.catbox) {
-      s.panel.append(checkbox('Also permanently delete the stored file', false, value => { permanent = value }), el('p', 'gig-muted', eligible.catbox ? 'Deleting this public file breaks every shared link to it. Permanent deletion cannot be undone.' : 'Local deletion is allowed only if Lumiverse finds no remaining references. Permanent deletion cannot be undone.'))
+      s.panel.append(checkbox(eligible.local ? 'Also delete the file saved on disk' : 'Also delete the public Catbox file', true, value => { permanent = value }), el('p', 'gig-muted', eligible.catbox ? 'Deleting this public file breaks every shared link to it. Permanent deletion cannot be undone.' : 'Local deletion is allowed only if Lumiverse finds no remaining references. Permanent deletion cannot be undone.'))
     }
     row.append(action('Cancel', s.close), action('Remove image', async () => {
       await requirePermissions()
@@ -280,8 +335,7 @@ export function setup(ctx: SpindleFrontendContext) {
         // Re-check ownership immediately before the separate irreversible action.
         const verified = await rpc<typeof eligible>('eligibility', { characterId: char.id, source: occurrence.source })
         if (verified.local && verified.imageId) {
-          const result = await hostRequest<{ deleted: boolean }>(`/images/${encodeURIComponent(verified.imageId)}?unused=true`, 'DELETE')
-          if (result.deleted) { await rpc('deleted-local', { characterId: char.id, imageId: verified.imageId }); message = 'Image removed and local file deleted.' }
+          if (await deleteLocalFile(char.id, verified.imageId)) message = 'Image removed and local file deleted.'
           else message = 'Image removed. The local file is still referenced elsewhere and was retained.'
         } else if (verified.catbox) { await rpc('delete-public', { characterId: char.id, source: occurrence.source }); message = 'Image removed and Catbox confirmed file deletion.' }
         else message = 'Image removed. File ownership could not be verified; the file was retained.'
@@ -301,21 +355,30 @@ export function setup(ctx: SpindleFrontendContext) {
     const attach = async (input: { dataUrl?: string; url?: string }) => { await rpc('attach', { ...input, characterId: char.id, index: greeting.index, original: greeting.text, title: greeting.title, settings }); s.close(); await loadCharacter() }
     const row = el('div', 'gig-actions'); row.append(action('Choose image file', async () => { const dataUrl = await pickDataUrl(); if (dataUrl) await attach({ dataUrl }) }), action('Attach URL', () => attach({ url: url.value }), 'gig-primary')); s.panel.append(row)
   }
-  async function applyResult(job: Job, char: Character, local = false) {
-    const fresh = await ctx.characters.get(char.id) as Character
-    const options = greetings(fresh), s = sheet('Apply saved image')
-    s.panel.append(el('p', 'gig-muted', 'Choose the greeting that should receive this saved image. Its current text will be preserved.'))
-    let index = Math.min(job.index, options.length - 1)
-    s.panel.append(select(options.map(g => [String(g.index), g.title]), String(index), value => { index = Number(value) }, 'Destination greeting'))
-    const row = el('div', 'gig-actions'); row.append(action('Cancel', s.close), action('Add image', async () => {
-      await rpc('apply', { characterId: char.id, id: job.id, explicit: { index, original: options[index].text, local } }); s.close(); await loadCharacter(); notify('Saved image added.')
+  async function attachPending(jobs: Job[], char: Character, local = false) {
+    await requirePermissions()
+    const { attached, skipped } = await rpc<{ attached: number; skipped: string[] }>('attach-pending', { characterId: char.id, ids: jobs.map(j => j.id), local })
+    await loadCharacter()
+    const done = attached ? `${attached === 1 ? 'Image' : `${attached} images`} attached. Undo is available.` : ''
+    notify([done, ...skipped.map(reason => `Not attached: ${reason}.`)].filter(Boolean).join(' '), !!skipped.length)
+  }
+  async function chooseGreeting(title: string, label: string, char: Character, current: number | undefined, move: (index: number, original: string) => Promise<unknown>) {
+    const options = greetings(await ctx.characters.get(char.id) as Character).filter(g => g.index !== current), s = sheet(title)
+    let target = options[0]
+    s.panel.append(el('p', 'gig-muted', 'Choose the greeting that should receive this image. Its text will be preserved.'),
+      select(options.map(g => [String(g.index), g.title]), String(target.index), value => { target = options.find(g => g.index === Number(value))! }, 'Destination greeting'))
+    const row = el('div', 'gig-actions'); row.append(action('Cancel', s.close), action(label, async () => {
+      await requirePermissions(); await move(target.index, target.text); s.close(); await loadCharacter(); notify(`Image moved to ${target.title}. Undo is available.`)
     }, 'gig-primary')); s.panel.append(row)
+  }
+  function movePending(job: Job, char: Character) {
+    return chooseGreeting('Move image to another greeting', 'Move and attach', char, jobGreeting(greetings(char), job)?.index, (index, original) => rpc('apply', { characterId: char.id, id: job.id, explicit: { index, original } }))
   }
   function batchContext() {
     if (!character || !active.chatId) throw new Error('Open the character’s chat first')
     return { characterId: character.id, chatId: active.chatId, settings: structuredClone(settings), guide: structuredClone(data.guide) }
   }
-  async function makeJob(greeting: Greeting, snapshot = batchContext()) {
+  async function makeJob(greeting: Greeting, snapshot: ReturnType<typeof batchContext> & { replaces?: string } = batchContext()) {
     await requirePermissions()
     const chat = await hostRequest<{ character_id: string }>(`/chats/${encodeURIComponent(snapshot.chatId)}`)
     if (chat.character_id !== snapshot.characterId) throw new Error('The active chat must belong to this character')
@@ -355,7 +418,7 @@ export function setup(ctx: SpindleFrontendContext) {
     running = true; stopRequested = false
     let job: Job | undefined
     try {
-      const reusable = [...data.jobs].reverse().find(j => j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted)
+      const reusable = [...data.jobs].reverse().find(j => j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.discarded && !j.replaces)
       job = reusable || await makeJob(greeting); batchIds = [job.id]; batchCharacter = job.characterId; batchJobs.set(job.id, job)
       await getPrompt(job)
       if (await editPrompt(job)) await executeJob(job)
@@ -373,7 +436,7 @@ export function setup(ctx: SpindleFrontendContext) {
     try {
       const jobs: Job[] = []
       for (const greeting of items) {
-        const cached = [...preparedJobs].reverse().find(j => j.characterId === snapshot.characterId && j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.inserted)
+        const cached = [...preparedJobs].reverse().find(j => j.characterId === snapshot.characterId && j.index === greeting.index && j.original === greeting.text && j.prompt && !j.generationStarted && !j.inserted && !j.discarded && !j.replaces)
         if (stopRequested) break
         const job = cached || await makeJob(greeting, snapshot); jobs.push(job); batchIds.push(job.id); batchJobs.set(job.id, job); batchCharacter = job.characterId
       }
@@ -384,6 +447,35 @@ export function setup(ctx: SpindleFrontendContext) {
       }
     } finally { running = false; renderBatch(); await loadCharacter() }
   }
+  /** Reuses a pending image's prompt for a new image that stays pending, optionally replacing the original. */
+  async function generateAgain(source: Job, replace: boolean) {
+    if (running) return
+    const greeting = character && jobGreeting(greetings(character), source)
+    if (!greeting) throw new Error('The greeting for this image no longer exists')
+    const snapshot = { ...batchContext(), replaces: replace ? source.id : undefined }
+    // A pinned seed with the same prompt would only reproduce the image being retried.
+    snapshot.settings.review = true; delete snapshot.settings.parameters.seed
+    running = true; stopRequested = false; batchIds = []; batchJobs.clear(); renderGreetings()
+    let job: Job | undefined
+    try {
+      job = await makeJob(greeting, snapshot); batchIds = [job.id]; batchCharacter = job.characterId
+      if (source.prompt) { Object.assign(job, await rpc<Job>('prepared', { characterId: job.characterId, id: job.id, prompt: source.prompt })); updateJob(job) }
+      else await getPrompt(job)
+      if (job.settings.reviewPrompt && !await editPrompt(job)) return
+      await executeJob(job)
+    } catch (e) {
+      if (job) await rpc('failed', { characterId: job.characterId, id: job.id, error: String(e) })
+      throw e
+    } finally { running = false; renderBatch(); await loadCharacter() }
+  }
+  /** The old image is deleted only once its replacement is ready, so a failed retry never loses it. */
+  async function replacePrevious(job: Job) {
+    const { data: stored } = await rpc<{ data: CharacterData }>('load', { characterId: job.characterId })
+    const previous = stored.jobs.find(j => j.id === job.replaces)
+    if (!previous || !isPending(previous)) return
+    try { const kept = await discardPending(previous, true); if (kept) notify(`Image replaced.${kept}`) }
+    catch (e) { notify(`The new image is ready, but the previous one could not be deleted: ${e instanceof Error ? e.message : String(e)}`, true) }
+  }
   async function executeJob(job: Job, retryGeneration = false) {
     if (stopRequested) return
     const options: { referenceDataUrl?: string; imageDataUrl?: string; retryGeneration: boolean } = { retryGeneration }
@@ -392,6 +484,7 @@ export function setup(ctx: SpindleFrontendContext) {
     if (job.imageId && !job.publicUrl && job.settings.host !== 'local') options.imageDataUrl = await localDataUrl(job.imageId)
     if (stopRequested) return
     const result = await rpc<Job>('run', { characterId: job.characterId, id: job.id, options }); updateJob(result)
+    if (result.replaces && result.stage === 'review') await replacePrevious(result)
     if (character?.id === job.characterId) await loadCharacter()
   }
   async function retryJobs(jobs: Job[]) {

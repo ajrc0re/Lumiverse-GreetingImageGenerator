@@ -30,7 +30,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (path.includes('/api/v1/connections/')) return Response.json({ name: 'Scene parser', model: 'Configured text model' })
   if (path.includes('/api/v1/chats/')) return Response.json({ character_id: 'mira' })
   if (path === '/api/v1/image-gen/preview-prompt') { await new Promise(r => setTimeout(r, 400)); return Response.json({ prompt: 'A cinematic illustration of a cartographer in a navy coat at a quiet railway station, warm evening light, painterly detail.', negativePrompt: 'text, watermark' }) }
-  if (init?.method === 'DELETE') return Response.json({ deleted: false })
+  if (init?.method === 'DELETE') return Response.json({ deleted: path.includes('/images/generated') })
   return realFetch(input, init)
 }) as typeof window.fetch
 function mount(target: HTMLElement, options: any, tag: string) {
@@ -63,6 +63,11 @@ setup({
         case 'undo': result = await engine.undo(p.characterId); break
         case 'remove': result = await engine.remove(p.characterId, p.index, p.original, p.occurrence); break
         case 'eligibility': result = await engine.fileEligibility(p.characterId, p.source); break
+        case 'attach-pending': result = await engine.attachPending(p.characterId, p.ids, p.local); break
+        case 'move': result = await engine.move(p.characterId, p.from, p.to); break
+        case 'discard': result = await engine.discard(p.characterId, p.id); break
+        case 'job-eligibility': result = await engine.jobEligibility(p.characterId, p.id); break
+        case 'deleted-local': result = await engine.deletedLocal(p.characterId, p.imageId); break
         case 'apply': result = await engine.apply(p.characterId, p.id, p.explicit); break
         default: throw new Error('This action is not enabled in the isolated preview')
       }

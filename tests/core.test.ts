@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { greetingPatch, greetings, imageOccurrences, insertImage, referenceParts, removeOccurrence, resolveImage, settingsFrom, supportsReference, targetIndex } from '../src/core'
+import { greetingPatch, greetings, imageOccurrences, insertImage, jobGreeting, moveMarkup, referenceParts, removeOccurrence, resolveImage, settingsFrom, supportsReference, targetIndex } from '../src/core'
 import type { Character } from '../src/types'
 export const character = (overrides: Partial<Character> = {}): Character => ({ id: 'c1', name: 'Mira', first_mes: 'Hello', alternate_greetings: ['Second'], description: '', personality: '', scenario: '', mes_example: '', creator_notes: '', system_prompt: '', post_history_instructions: '', tags: [], creator: '', image_id: null, world_book_ids: [], extensions: {}, created_at: 1, updated_at: 1, ...overrides })
 
@@ -23,6 +23,17 @@ describe('source-preserving greeting images', () => {
   test('ignores fenced, inline, and indented code', () => {
     const text = '```md\n![a](x.png)\n```\n`![b](y.png)`\n    <img src="z.png">\n![real](r.png)'
     expect(imageOccurrences(text).map(x => x.source)).toEqual(['r.png'])
+  })
+  test('a job follows its greeting through image changes, reordering, and edits', () => {
+    const job = { index: 0, original: 'Hello\n\n![a](/api/v1/images/a)' }, at = (c: Character) => jobGreeting(greetings(c), job)?.index
+    expect(at(character({ first_mes: 'Hello' }))).toBe(0)
+    expect(at(character({ first_mes: 'Second', alternate_greetings: ['Hello\n\n![b](/api/v1/images/b)'] }))).toBe(1)
+    expect(at(character({ first_mes: 'Hello, edited' }))).toBe(0)
+    expect(jobGreeting(greetings(character({ alternate_greetings: [] })), { index: 1, original: 'Second' })).toBeUndefined()
+  })
+  test('moving a reference-style image makes it self-contained', () => {
+    const text = '![pic][x]\n\n[x]: https://host/a.png', c = character({ first_mes: text })
+    expect(moveMarkup('Second', imageOccurrences(text)[0], c, 'end')).toBe('Second\n\n![pic](<https://host/a.png>)')
   })
   test('ignores an unclosed fence', () => expect(imageOccurrences('```\n![a](x.png)')).toHaveLength(0))
   test('handles nested inline backticks and does not confuse HTML attribute contents', () => {
@@ -51,7 +62,7 @@ describe('source-preserving greeting images', () => {
   })
   test('detects stale/reordered greetings and patches only one field', () => {
     const c = character(); expect(() => targetIndex(c, 1, 'Changed')).toThrow('changed')
-    expect(greetingPatch(c, 1, 'New')).toEqual({ alternate_greetings: ['New'] })
+    expect(greetingPatch(c, [{ index: 1, before: 'Second', after: 'New' }])).toEqual({ alternate_greetings: ['New'] })
     expect(c.alternate_greetings).toEqual(['Second'])
   })
   test('validates settings and reference schemas', () => {

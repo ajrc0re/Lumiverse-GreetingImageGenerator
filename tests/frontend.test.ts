@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, mock, test } from 'bun:test'
 import { Window } from 'happy-dom'
 import { setup } from '../src/frontend'
 import { fixture } from './engine.test'
@@ -9,12 +9,14 @@ test.each(['selector', 'unwired', 'legacy', 'lan-http'])('drawer workflow with %
   for (const key of ['document', 'window', 'location', 'navigator', 'HTMLElement', 'FileReader']) {
     saved.set(key, Object.getOwnPropertyDescriptor(globalThis, key)); Object.defineProperty(globalThis, key, { value: (win as any)[key] || (key === 'window' ? win : undefined), configurable: true, writable: true })
   }
-  const previousFetch = globalThis.fetch, f = fixture(), replies: Array<(payload: any) => void> = [], states: Array<(payload: any) => void> = [], events = new Map<string, () => void>()
+  const previousFetch = globalThis.fetch, f = fixture(), replies: Array<(payload: any) => void> = [], states: Array<(payload: any) => void> = [], events = new Map<string, (payload?: unknown) => void>()
   const cryptoDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!
   const httpCrypto = { getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto) }
   const requests: string[] = []
   let active: any = { characterId: 'c1', chatId: 'chat' }, promptCalls = 0
-  globalThis.fetch = (async (url: any) => {
+  const deleted: string[] = []
+  globalThis.fetch = (async (url: any, init?: RequestInit) => {
+    if (init?.method === 'DELETE') { deleted.push(String(url)); return Response.json({ deleted: true }) }
     if (String(url).includes('/settings/')) return Response.json({ value: {} })
     if (String(url).includes('/chats/')) return Response.json({ character_id: 'c1' })
     if (String(url).includes('/preview-prompt')) { promptCalls++; return Response.json({ prompt: 'Original image prompt' }) }
@@ -52,6 +54,10 @@ test.each(['selector', 'unwired', 'legacy', 'lan-http'])('drawer workflow with %
             case 'run': result = await f.engine.run(p.characterId, p.id, p.options); break
             case 'eligibility': result = await f.engine.fileEligibility(p.characterId, p.source); break
             case 'remove': result = await f.engine.remove(p.characterId, p.index, p.original, p.occurrence); break
+            case 'attach-pending': result = await f.engine.attachPending(p.characterId, p.ids, p.local); break
+            case 'discard': result = await f.engine.discard(p.characterId, p.id); break
+            case 'job-eligibility': result = await f.engine.jobEligibility(p.characterId, p.id); break
+            case 'deleted-local': result = await f.engine.deletedLocal(p.characterId, p.imageId); break
             case 'undo': result = await f.engine.undo(p.characterId); break
             case 'settings': break
             default: throw new Error(`Unexpected action ${message.action}`)
@@ -70,8 +76,25 @@ test.each(['selector', 'unwired', 'legacy', 'lan-http'])('drawer workflow with %
     document.querySelector<HTMLButtonElement>('[aria-label="Generate an image for Main greeting"]')!.click(); await flush()
     expect(promptCalls).toBe(1); expect(f.api.imageGen.generate.mock.calls[0][0]).toMatchObject({ prompt: 'Edited image prompt' })
     expect(f.card().first_mes).toContain('!['); expect(f.card().alternate_greetings).toEqual(['Second'])
-    document.querySelector<HTMLButtonElement>('[aria-label="Remove this image"]')!.click(); await flush(); find('Remove image').click(); await flush(); expect(f.card().first_mes.trim()).toBe('Hello')
+    document.querySelector<HTMLButtonElement>('[aria-label="Remove this image"]')!.click(); await flush()
+    const deleteFile = document.querySelector<HTMLInputElement>('.gig-sheet input[type=checkbox]')!; expect(deleteFile.checked).toBe(true); deleteFile.click() // Keep the file so the removal can be undone.
+    find('Remove image').click(); await flush(); expect(deleted).toEqual([]); expect(f.card().first_mes.trim()).toBe('Hello')
     find('Undo last image edit').click(); await flush(); expect(f.card().first_mes).toContain('![')
+    // Continue with the same image waiting for review.
+    ;(await f.engine.load('c1')).jobs[0].inserted = false; (await f.engine.load('c1')).jobs[0].stage = 'review'; f.edit({ first_mes: 'Hello' })
+    events.get('CHARACTER_EDITED')?.({ id: 'c1' }); await flush()
+    const sources = () => Array.from(document.querySelectorAll<HTMLImageElement>('.gig-pending img')).map(i => i.getAttribute('src')!.split('/').pop())
+    expect(sources()).toEqual(['i1'])
+    f.api.imageGen.generate = mock(async () => { throw new Error('Provider offline') }); find('Regenerate').click(); await flush()
+    expect(sources()).toEqual(['i1']); expect(deleted).toEqual([]); expect(mount.textContent).toContain('Provider offline'); find('Dismiss').click(); await flush()
+    f.api.imageGen.generate = mock(async () => ({ imageId: 'i2', imageUrl: '/api/v1/image-gen/results/i2', imageDataUrl: '' })); find('Regenerate').click(); await flush()
+    expect(sources()).toEqual(['i2']); expect(deleted).toEqual(['/api/v1/images/i1?unused=true']); expect(promptCalls).toBe(1); expect(f.card().first_mes).toBe('Hello')
+    f.api.imageGen.generate = mock(async () => ({ imageId: 'i3', imageUrl: '/api/v1/image-gen/results/i3', imageDataUrl: '' })); find('Generate another').click(); await flush()
+    expect(sources()).toEqual(['i2', 'i3']); expect(deleted).toHaveLength(1)
+    document.querySelector<HTMLButtonElement>('[aria-label="Delete this pending image"]')!.click(); await flush()
+    expect(document.querySelector<HTMLInputElement>('.gig-sheet input[type=checkbox]')!.checked).toBe(true); find('Delete image').click(); await flush()
+    expect(sources()).toEqual(['i3']); expect(deleted.at(-1)).toContain('/i2?'); find('Attach').click(); await flush()
+    expect(sources()).toEqual([]); expect(document.querySelector('.gig-sheet')).toBeNull(); expect(f.card().first_mes).toContain('/i3')
     const filter = document.querySelector<HTMLSelectElement>('[aria-label="Image filter"]')!; filter.value = 'without'; filter.dispatchEvent(new win.Event('change') as any)
     expect(mount.querySelectorAll('.gig-card')).toHaveLength(1)
     const multi = Array.from(document.querySelectorAll<HTMLInputElement>('input[type=checkbox]')).find(i => i.parentElement?.textContent === 'Multiselect')!; multi.click(); find('Select all').click(); expect(mount.textContent).toContain('1 selected')
