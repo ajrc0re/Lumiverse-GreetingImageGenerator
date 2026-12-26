@@ -1,6 +1,8 @@
 # Working on Lumiverse Greeting Image Generator
 
-- Bump `version` in `spindle.json` with every commit (patch for fixes and small changes, minor for features), and set `package.json` to the same version. Lumiverse uses the manifest version to notice updates, and the Release workflow fails if the two differ or if a pull request doesn't raise the version.
+- Bump `version` in `spindle.json` only for changes that ship to users: anything that changes `dist/` or `spindle.json`. Use patch for fixes and small changes, and minor for features. Don't bump it for changes to the README, workflows, tests, or this file, because every new version publishes a release for Illarin to import. One bump per pull request is enough.
+- Set `package.json` to the same version as `spindle.json`. The Release workflow fails if the two differ, or if a pull request changes `dist/` or `spindle.json` without raising the version.
+- Lumiverse finds updates by comparing commits on `main`, not versions. It uses the version to decide whether an open page reloads the extension, so a shipped change without a bump can leave an open page running the old code.
 - Before committing, run `bun run typecheck`, `bun test tests`, and `bunx bun@$(cat .bun-version) run build`. The built `dist/` files are committed, and the workflow rebuilds them to check that they match. Other Bun versions can bundle the same source differently, so always build with the version in `.bun-version`.
 - Pushing a new `spindle.json` version to `main` publishes a GitHub release (`.github/workflows/release.yml`). Illarin imports the release's source archive, so the committed `dist/` files are what people install. Update the release notes with every version bump, as described below.
 
@@ -8,12 +10,13 @@
 
 `.github/release-notes/` holds one file per release, named after its version: `vX.Y.Z.md`. The workflow publishes the file that matches the version in `spindle.json` as the release's description. If no file matches the version exactly, GitHub generates the notes instead.
 
-With every version bump, in the same commit:
+With every version bump, in the same pull request:
 
-1. Check whether the old version was released: look for its tag with `git ls-remote --tags origin`.
-   - **Released:** leave its file as it is and add a new file for the new version, with notes for the new changes only.
-   - **Not released:** rename its file to the new version, for example `git mv .github/release-notes/v1.2.1.md .github/release-notes/v1.2.2.md`. Keep the contents and add the new changes, so nothing unreleased is lost.
-2. Update every version number and link in the new version's file. The "Full changelog" link compares the last released tag with the new one: `https://github.com/ajrc0re/Lumiverse-GreetingImageGenerator/compare/vOLD...vNEW`.
+1. Add a new file for the new version. Never rename, replace, or delete the files of earlier versions, because they are kept as history.
+2. Describe only what changed since the last released version. To find it, list the tags with `git ls-remote --tags origin`. If an earlier version has a file but no tag, it was never released, so include its changes in the new file too.
+3. Compare the last released tag with the new one in the "Full changelog" link: `https://github.com/ajrc0re/Lumiverse-GreetingImageGenerator/compare/vOLD...vNEW`.
+
+A pull request without a version bump needs no release notes.
 
 Write the notes for people who use the extension, not for developers:
 

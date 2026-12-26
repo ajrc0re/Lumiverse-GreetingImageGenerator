@@ -21,7 +21,7 @@ Build with the Bun version in `.bun-version`; other versions can bundle the same
 
 ### Releasing
 
-Every pull request raises the version in `spindle.json` and `package.json` and commits the rebuilt `dist` files. The Release workflow checks this along with the types and tests. Merging to `main` publishes the new version as a GitHub release. Its description comes from the matching file in `.github/release-notes/`; `AGENTS.md` explains how to write it.
+A pull request that changes what users get (`dist` or `spindle.json`) raises the version in `spindle.json` and `package.json`; other pull requests leave it alone. The Release workflow checks this, the types, the tests, and that the committed `dist` files are current. Merging a new version to `main` publishes it as a GitHub release. Its description comes from the matching file in `.github/release-notes/`; `AGENTS.md` explains how to write it.
 
 The isolated UI preview runs with `bun run preview` at `http://127.0.0.1:4318`. It uses in-memory sample characters, simulated generations, and lightweight stand-ins for Lumiverse’s mounted form components. It does not contact image providers or Catbox. Real host components are used in the installed extension.
 
